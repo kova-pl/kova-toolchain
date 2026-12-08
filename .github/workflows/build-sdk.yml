@@ -1,0 +1,181 @@
+name: build-sdk
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example llvm-23.1.6-sdk-v1
+        required: true
+        type: string
+      publish:
+        description: Publish a GitHub Release
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags: ['llvm-*']
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  SDK_VERSION_FILE: toolchain.versions.json
+
+jobs:
+  build-posix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+            os: linux
+          - target: macos-arm64
+            runner: macos-15
+            os: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Linux build tools
+        if: matrix.os == 'linux'
+        run: |
+          set -o pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd \
+            clang-23 lld-23 llvm-23 libclang-rt-23-dev
+          echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+      - name: Install macOS build tools
+        if: matrix.os == 'macos'
+        run: |
+          test "$(uname -m)" = arm64
+          brew install cmake ninja llvm@23 zstd
+          llvm_bin="$(brew --prefix llvm@23)/bin"
+          test -x "$llvm_bin/clang"
+          test -x "$llvm_bin/clang++"
+          printf 'CC=%s/clang\nCXX=%s/clang++\n' "$llvm_bin" "$llvm_bin" >> "$GITHUB_ENV"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+      - name: Build producer SDK
+        run: |
+          bash scripts/build_posix_sdk.sh --target "${{ matrix.target }}" \
+            --sdk-dir "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" >"$RUNNER_TEMP/build.log" 2>&1
+      - name: Sanitize and pack
+        run: |
+          python3 scripts/relocate_and_pack.py sanitize \
+            --sdk-dir "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" \
+            --producer-prefix "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" \
+            --extra-prefix "$RUNNER_TEMP/kova-static-llvm-build" >"$RUNNER_TEMP/pack.log" 2>&1
+          python3 scripts/relocate_and_pack.py pack \
+            --target "${{ matrix.target }}" \
+            --sdk-dir "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" \
+            --version-file toolchain.versions.json \
+            --tag "$RELEASE_TAG" --output-dir "$RUNNER_TEMP/dist" >>"$RUNNER_TEMP/pack.log" 2>&1
+      - name: Delete producer and prove relocation
+        run: |
+          rm -rf "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}"
+          python3 scripts/verify_relocation.py \
+            --archive "$RUNNER_TEMP/dist/kova-toolchain-$RELEASE_TAG-${{ matrix.target }}.tar.zst" \
+            --target "${{ matrix.target }}" \
+            --producer-prefix "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" \
+            --work-dir "$RUNNER_TEMP/consumer" >"$RUNNER_TEMP/verify.log" 2>&1
+      - name: Show failure log
+        if: failure()
+        run: tail -n 80 "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/pack.log" "$RUNNER_TEMP/verify.log" 2>/dev/null || true
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kova-toolchain-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/*.tar.zst
+            ${{ runner.temp }}/dist/*.sha256
+            ${{ runner.temp }}/dist/*.manifest.json
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build producer SDK
+        shell: pwsh
+        run: |
+          ./scripts/build_windows_sdk.ps1 -SdkDir "$env:RUNNER_TEMP/producer-sdk-windows-x86_64" 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/build.log"
+      - name: Sanitize and pack
+        shell: pwsh
+        run: |
+          $producer = "$env:RUNNER_TEMP/producer-sdk-windows-x86_64"
+          python scripts/relocate_and_pack.py sanitize --sdk-dir $producer --producer-prefix $producer --extra-prefix $env:RUNNER_TEMP 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/pack.log"
+          python scripts/relocate_and_pack.py pack --target windows-x86_64 --sdk-dir $producer `
+            --version-file toolchain.versions.json --tag "$env:RELEASE_TAG" --output-dir "$env:RUNNER_TEMP/dist" `
+            --required-artifact lib/cmake/llvm/LLVMConfig.cmake `
+            --required-artifact lib/cmake/lld/LLDConfig.cmake `
+            --required-artifact lib/LLVMCore.lib `
+            --required-artifact lib/lldCOFF.lib `
+            --required-artifact lib/lldCommon.lib `
+            --required-artifact lib/lldWasm.lib 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/pack.log" -Append
+      - name: Delete producer and prove relocation
+        shell: pwsh
+        run: |
+          $producer = "$env:RUNNER_TEMP/producer-sdk-windows-x86_64"
+          Remove-Item -LiteralPath $producer -Recurse -Force
+          python scripts/verify_relocation.py `
+            --archive "$env:RUNNER_TEMP/dist/kova-toolchain-$env:RELEASE_TAG-windows-x86_64.tar.zst" `
+            --target windows-x86_64 --producer-prefix $producer --work-dir "$env:RUNNER_TEMP/consumer" 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/verify.log"
+      - name: Show failure log
+        if: failure()
+        shell: pwsh
+        run: Get-Content -Path "$env:RUNNER_TEMP/build.log", "$env:RUNNER_TEMP/pack.log", "$env:RUNNER_TEMP/verify.log" -Tail 80 -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kova-toolchain-windows-x86_64
+          path: |
+            ${{ runner.temp }}/dist/*.tar.zst
+            ${{ runner.temp }}/dist/*.sha256
+            ${{ runner.temp }}/dist/*.manifest.json
+          if-no-files-found: error
+
+  publish:
+    needs: [build-posix, build-windows]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Merge manifests
+        run: |
+          python3 scripts/relocate_and_pack.py merge-manifests \
+            --input-dir artifacts --tag "$RELEASE_TAG" --output-dir dist
+          cp artifacts/*.tar.zst artifacts/*.sha256 dist/
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/*.tar.zst dist/*.sha256 dist/manifest.json dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "Kova static toolchain $RELEASE_TAG" --generate-notes

@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install validator
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+      - name: Contract tests
+        run: python3 -B -m unittest discover -s tests -v
+      - name: POSIX plan
+        run: |
+          bash scripts/build_posix_sdk.sh --target linux-x86_64 --print-plan > /tmp/linux-x86_64.json
+          bash scripts/build_posix_sdk.sh --target linux-aarch64 --print-plan > /tmp/linux-aarch64.json
+          bash scripts/build_posix_sdk.sh --target macos-arm64 --print-plan > /tmp/macos-arm64.json
+      - name: Shell syntax
+        run: bash -n scripts/build_posix_sdk.sh
+      - name: YAML lint
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          for path in sorted(Path('.github/workflows').glob('*.yml')):
+              with path.open(encoding='utf-8') as stream:
+                  yaml.safe_load(stream)
+              print(f'valid: {path}')
+          PY
+      - name: Relocation sanitizer fixtures
+        run: python3 -B -m unittest tests.test_relocate_and_pack tests.test_verify_relocation -v
