@@ -110,17 +110,25 @@ def run_checked(command: list[str], cwd: Path, env: dict | None = None) -> subpr
     return result
 
 
-def cmake_compiler() -> tuple[str | None, str | None]:
+def cmake_compiler(target: str, environ: dict[str, str] | None = None) -> tuple[str | None, str | None]:
     if sys.platform == "win32":
         return None, None
-    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang")
-    cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("clang++")
+    environ = os.environ if environ is None else environ
+    cc_names = ("clang-23", "clang")
+    cxx_names = ("clang++-23", "clang++")
+    if target.startswith("linux-"):
+        pass
+    else:
+        cc_names = ("clang",)
+        cxx_names = ("clang++",)
+    cc = environ.get("CC") or next((shutil.which(name) for name in cc_names if shutil.which(name)), None)
+    cxx = environ.get("CXX") or next((shutil.which(name) for name in cxx_names if shutil.which(name)), None)
     return cc, cxx
 
 
 def build_smoke(sdk: Path, target: str, work: Path) -> Path:
     build = work / "smoke-build"
-    cc, cxx = cmake_compiler()
+    cc, cxx = cmake_compiler(target)
     command = [
         "cmake", "-S", str(ROOT / "tests" / "relocation_smoke"), "-B", str(build),
         "-DCMAKE_BUILD_TYPE=Release", f"-DKOVA_SDK_DIR={sdk}", f"-DKOVA_TARGET={target}",

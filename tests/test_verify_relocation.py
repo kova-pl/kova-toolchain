@@ -2,12 +2,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "verify_relocation.py"
 PACK = ROOT / "scripts" / "relocate_and_pack.py"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import verify_relocation
 
 
 class VerifyRelocationGuardsTests(unittest.TestCase):
@@ -16,6 +20,30 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             [sys.executable, "-B", str(TOOL), *args],
             capture_output=True, text=True, check=False,
         )
+
+    def test_linux_compiler_selection_prefers_clang_23_then_clang(self):
+        with mock.patch.object(verify_relocation.shutil, "which", side_effect=lambda name: {
+            "clang-23": "/usr/bin/clang-23",
+            "clang++-23": "/usr/bin/clang++-23",
+            "clang": "/usr/bin/clang",
+            "clang++": "/usr/bin/clang++",
+            "cc": "/usr/bin/cc",
+            "c++": "/usr/bin/c++",
+        }.get(name)):
+            self.assertEqual(
+                verify_relocation.cmake_compiler("linux-x86_64", {}),
+                ("/usr/bin/clang-23", "/usr/bin/clang++-23"),
+            )
+        with mock.patch.object(verify_relocation.shutil, "which", side_effect=lambda name: {
+            "clang": "/usr/bin/clang",
+            "clang++": "/usr/bin/clang++",
+            "cc": "/usr/bin/cc",
+            "c++": "/usr/bin/c++",
+        }.get(name)):
+            self.assertEqual(
+                verify_relocation.cmake_compiler("linux-x86_64", {}),
+                ("/usr/bin/clang", "/usr/bin/clang++"),
+            )
 
     def test_refuses_when_producer_prefix_still_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
