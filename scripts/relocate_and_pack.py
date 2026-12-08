@@ -55,7 +55,7 @@ def resolve_prefixes(root: Path, prefixes: list[str]) -> list[str]:
             fail("prefix must not be empty")
         path = Path(candidate)
         if path.is_absolute():
-            variants = [candidate, candidate.rstrip("/\\")]
+            variants = [candidate, candidate.rstrip("/\\"), str(path.resolve())]
         else:
             variants = [str((root / candidate).resolve()), str(root / candidate)]
         for value in variants:

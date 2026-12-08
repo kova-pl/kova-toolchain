@@ -1,0 +1,63 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = ROOT / "scripts" / "verify_relocation.py"
+PACK = ROOT / "scripts" / "relocate_and_pack.py"
+
+
+class VerifyRelocationGuardsTests(unittest.TestCase):
+    def run_tool(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(TOOL), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_refuses_when_producer_prefix_still_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            producer = Path(tmp) / "producer"
+            producer.mkdir()
+            archive = Path(tmp) / "fake.tar.zst"
+            archive.write_bytes(b"not an archive")
+            res = self.run_tool(
+                "--archive", str(archive), "--target", "linux-x86_64",
+                "--producer-prefix", str(producer),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("producer prefix still exists", res.stderr)
+
+    def test_reports_producer_path_leak_after_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            producer = Path(tmp) / "producer-sdk"
+            sdk = Path(tmp) / "sdk"
+            (sdk / "lib" / "cmake" / "llvm").mkdir(parents=True)
+            (sdk / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake").write_text(
+                f'set(LEAK "{producer}")\n', encoding="utf-8"
+            )
+            (sdk / "sdk-metadata.json").write_text('{"target":"linux-x86_64"}\n', encoding="utf-8")
+            output = Path(tmp) / "dist"
+            pack = subprocess.run(
+                [
+                    sys.executable, "-B", str(PACK), "pack", "--target", "linux-x86_64",
+                    "--sdk-dir", str(sdk), "--version-file", str(ROOT / "toolchain.versions.json"),
+                    "--tag", "test", "--output-dir", str(output),
+                    "--required-artifact", "sdk-metadata.json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(pack.returncode, 0, pack.stderr)
+            archive = next(output.glob("*.tar.zst"))
+            res = self.run_tool(
+                "--archive", str(archive), "--target", "linux-x86_64",
+                "--producer-prefix", str(producer), "--work-dir", str(Path(tmp) / "consumer"),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("producer prefix leaked", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
