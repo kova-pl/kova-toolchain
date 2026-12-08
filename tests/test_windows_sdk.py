@@ -1,5 +1,7 @@
 import json
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +11,40 @@ BUILD = ROOT / "scripts" / "build_windows_sdk.ps1"
 
 
 class WindowsSdkContractTests(unittest.TestCase):
+    def powershell(self):
+        exe = shutil.which("pwsh")
+        if not exe:
+            self.skipTest("pwsh is not installed")
+        return exe
+
+    def create_sdk(self, root: Path, libraries: dict[str, tuple[str, ...]]) -> Path:
+        sdk = root / "sdk with spaces"
+        for relative in (
+            "lib/cmake/llvm/LLVMConfig.cmake",
+            "lib/cmake/lld/LLDConfig.cmake",
+            "lib/LLVMCore.lib",
+            "lib/LLVMSupport.lib",
+            "lib/lldCommon.lib",
+            "lib/lldCOFF.lib",
+            "lib/lldWasm.lib",
+        ):
+            path = sdk / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = "set(LLVM_VERSION 23.1.6)\n" if "LLVMConfig" in relative else "LLD\n"
+            path.write_text(text, encoding="utf-8")
+        for names in libraries.values():
+            for name in names:
+                path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n", encoding="utf-8")
+        return sdk
+
+    def verify_only(self, sdk: Path):
+        return subprocess.run(
+            [self.powershell(), "-NoProfile", "-File", str(BUILD), "-SdkDir", str(sdk), "-VerifyOnly"],
+            capture_output=True, text=True, check=False,
+        )
+
     def test_contract_values_match_versions_file(self):
         contract = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
         script = BUILD.read_text(encoding="utf-8")
@@ -47,11 +83,8 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertIn("--strip-components 1", script)
 
     def test_print_plan_when_powershell_is_available(self):
-        exe = "pwsh" if subprocess.run(["bash", "-lc", "command -v pwsh"], capture_output=True, text=True).returncode == 0 else None
-        if not exe:
-            self.skipTest("pwsh is not installed")
         result = subprocess.run(
-            [exe, "-NoProfile", "-File", str(BUILD), "-PrintPlan"],
+            [self.powershell(), "-NoProfile", "-File", str(BUILD), "-PrintPlan"],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -60,6 +93,55 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertEqual(plan["llvm_version"], "23.1.6")
         self.assertEqual(plan["static_crt"], "MultiThreaded")
         self.assertIn("vcpkg_packages", plan)
+        groups = {item["name"]: item for item in plan["required_static_library_groups"]}
+        self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "zs.lib", "zlibstatic.lib"])
+        self.assertEqual(groups["zstd"]["accepted"], ["zstd.lib", "zstd_static.lib"])
+        self.assertEqual(groups["libxml2"]["accepted"], ["libxml2.lib", "libxml2s.lib"])
+
+    def test_verify_only_accepts_zlib_1_4_and_legacy_archive_names(self):
+        for zlib_name in ("zs.lib", "zlib.lib"):
+            with self.subTest(zlib_name=zlib_name), tempfile.TemporaryDirectory() as tmp:
+                sdk = self.create_sdk(
+                    Path(tmp),
+                    {
+                        "zlib": (zlib_name,),
+                        "zstd": ("zstd.lib",),
+                        "libxml2": ("libxml2.lib",),
+                    },
+                )
+                result = self.verify_only(sdk)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Verified static Windows SDK", result.stdout)
+
+    def test_verify_only_accepts_fallback_zstd_and_libxml2_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = self.create_sdk(
+                Path(tmp),
+                {
+                    "zlib": ("zlibstatic.lib",),
+                    "zstd": ("zstd_static.lib",),
+                    "libxml2": ("libxml2s.lib",),
+                },
+            )
+            result = self.verify_only(sdk)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_verify_only_fails_cleanly_and_lists_libraries_without_zlib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = self.create_sdk(
+                Path(tmp),
+                {
+                    "zstd": ("zstd.lib",),
+                    "libxml2": ("libxml2.lib",),
+                },
+            )
+            result = self.verify_only(sdk)
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertIn("missing zlib", output)
+            for name in ("zlib.lib", "zs.lib", "zlibstatic.lib"):
+                self.assertIn(name, output)
+            self.assertIn("libxml2.lib", output)
 
 
 if __name__ == "__main__":
