@@ -124,6 +124,19 @@ def run_checked(command: list[str], cwd: Path, env: dict | None = None) -> subpr
     return result
 
 
+def _is_clang_compiler(value: str) -> bool:
+    return Path(value.replace("\\", "/")).name.lower().startswith("clang")
+
+
+def _resolve_linux_compiler(
+    environ: dict[str, str], variable: str, candidates: tuple[str, ...]
+) -> str | None:
+    value = environ.get(variable)
+    if value and _is_clang_compiler(value) and (shutil.which(value) or Path(value).is_file()):
+        return value
+    return next((shutil.which(name) for name in candidates if shutil.which(name)), None)
+
+
 def cmake_compiler(
     target: str | None = None, environ: dict[str, str] | None = None
 ) -> tuple[str | None, str | None]:
@@ -137,12 +150,21 @@ def cmake_compiler(
     else:
         cc_names = ("clang",)
         cxx_names = ("clang++",)
-    cc = environ.get("CC")
-    if not cc:
-        cc = next((shutil.which(name) for name in cc_names if shutil.which(name)), None)
-    cxx = environ.get("CXX")
-    if not cxx:
-        cxx = next((shutil.which(name) for name in cxx_names if shutil.which(name)), None)
+    if linux:
+        cc = _resolve_linux_compiler(environ, "CC", cc_names)
+        cxx = _resolve_linux_compiler(environ, "CXX", cxx_names)
+        if cc is None or cxx is None:
+            fail(
+                "Linux relocation verification requires clang and clang++ "
+                "(e.g. clang-23 / clang++-23)"
+            )
+    else:
+        cc = environ.get("CC")
+        if not cc:
+            cc = next((shutil.which(name) for name in cc_names if shutil.which(name)), None)
+        cxx = environ.get("CXX")
+        if not cxx:
+            cxx = next((shutil.which(name) for name in cxx_names if shutil.which(name)), None)
     return cc, cxx
 
 
