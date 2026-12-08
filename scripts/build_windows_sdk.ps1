@@ -42,10 +42,24 @@ $requiredArtifacts = @(
     'lib/LLVMSupport.lib',
     'lib/lldCommon.lib',
     'lib/lldCOFF.lib',
-    'lib/lldWasm.lib',
-    'vcpkg-installed/x64-windows-static/lib/zlib.lib',
-    'vcpkg-installed/x64-windows-static/lib/zstd.lib',
-    'vcpkg-installed/x64-windows-static/lib/libxml2.lib'
+    'lib/lldWasm.lib'
+)
+$requiredStaticLibraries = @(
+    [ordered]@{
+        name = 'zlib'
+        directory = 'vcpkg-installed/x64-windows-static/lib'
+        accepted = @('zlib.lib', 'zs.lib', 'zlibstatic.lib')
+    },
+    [ordered]@{
+        name = 'zstd'
+        directory = 'vcpkg-installed/x64-windows-static/lib'
+        accepted = @('zstd.lib', 'zstd_static.lib')
+    },
+    [ordered]@{
+        name = 'libxml2'
+        directory = 'vcpkg-installed/x64-windows-static/lib'
+        accepted = @('libxml2.lib', 'libxml2s.lib')
+    }
 )
 
 if ($PrintPlan) {
@@ -70,30 +84,74 @@ if ($PrintPlan) {
         dynamic_crt_allowed = $false
         static_flags = @('/MT', '/EHsc')
         required_artifacts = $requiredArtifacts
+        required_static_library_groups = @($requiredStaticLibraries | ForEach-Object {
+            [ordered]@{
+                name = $_.name
+                directory = $_.directory
+                accepted = @($_.accepted)
+                required_count = 1
+            }
+        })
     } | ConvertTo-Json -Depth 8
     exit 0
 }
 
+function Show-VcpkgLibraryDiagnostics {
+    param([string]$Root)
+    $libraryDir = Join-Path $Root 'vcpkg-installed/x64-windows-static/lib'
+    Write-Host "Static vcpkg libraries under ${libraryDir}:"
+    if (Test-Path -LiteralPath $libraryDir -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $libraryDir -File | Sort-Object Name)
+        if ($files.Count -eq 0) {
+            Write-Host '  <directory is empty>'
+        } else {
+            $files | ForEach-Object { Write-Host "  $($_.Name)" }
+        }
+    } else {
+        Write-Host '  <directory is missing>'
+    }
+}
+
 function Test-Sdk {
     param([string]$Root)
-    foreach ($relative in $requiredArtifacts) {
-        $path = Join-Path $Root $relative
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Static Windows SDK is missing $relative."
+    try {
+        foreach ($relative in $requiredArtifacts) {
+            $path = Join-Path $Root $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "Static Windows SDK is missing $relative."
+            }
         }
-    }
-    $forbidden = Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Recurse -File |
-        Where-Object { $_.Name -match '^(msvcrt|msvcrtd|ucrtbase)\.(lib|dll)$' }
-    if ($forbidden) {
-        throw "Static Windows SDK contains dynamic CRT artifacts: $($forbidden[0].FullName)"
-    }
-    $config = Get-Content -LiteralPath (Join-Path $Root 'lib/cmake/llvm/LLVMConfig.cmake') -Raw
-    if ($config -match 'CMAKE_MSVC_RUNTIME_LIBRARY\s+"MultiThreaded(Debug)?DLL') {
-        throw 'LLVMConfig.cmake requests a dynamic MSVC runtime.'
-    }
-    $lldConfig = Get-Content -LiteralPath (Join-Path $Root 'lib/cmake/lld/LLDConfig.cmake') -Raw
-    if ($lldConfig -notmatch 'LLD') {
-        throw 'LLDConfig.cmake does not look like an LLD package.'
+        foreach ($group in $requiredStaticLibraries) {
+            $directory = Join-Path $Root $group.directory
+            $matched = $null
+            foreach ($name in $group.accepted) {
+                $candidate = Join-Path $directory $name
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    $matched = "$($group.directory)/$name"
+                    break
+                }
+            }
+            if (-not $matched) {
+                $accepted = $group.accepted -join ', '
+                throw "Static Windows SDK is missing $($group.name); expected one of: $accepted."
+            }
+        }
+        $forbidden = Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Recurse -File |
+            Where-Object { $_.Name -match '^(msvcrt|msvcrtd|ucrtbase)\.(lib|dll)$' }
+        if ($forbidden) {
+            throw "Static Windows SDK contains dynamic CRT artifacts: $($forbidden[0].FullName)"
+        }
+        $config = Get-Content -LiteralPath (Join-Path $Root 'lib/cmake/llvm/LLVMConfig.cmake') -Raw
+        if ($config -match 'CMAKE_MSVC_RUNTIME_LIBRARY\s+"MultiThreaded(Debug)?DLL') {
+            throw 'LLVMConfig.cmake requests a dynamic MSVC runtime.'
+        }
+        $lldConfig = Get-Content -LiteralPath (Join-Path $Root 'lib/cmake/lld/LLDConfig.cmake') -Raw
+        if ($lldConfig -notmatch 'LLD') {
+            throw 'LLDConfig.cmake does not look like an LLD package.'
+        }
+    } catch {
+        Show-VcpkgLibraryDiagnostics -Root $Root
+        throw
     }
 }
 

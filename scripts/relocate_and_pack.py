@@ -189,8 +189,51 @@ def metadata_for(target: str, tag: str, versions: dict, sdk_dir: Path, required:
     }
 
 
+WINDOWS_VCPKG_LIBRARY_DIR = "vcpkg-installed/x64-windows-static/lib"
+WINDOWS_STATIC_LIBRARY_GROUPS = {
+    "zlib": ("zlib.lib", "zs.lib", "zlibstatic.lib"),
+    "zstd": ("zstd.lib", "zstd_static.lib"),
+    "libxml2": ("libxml2.lib", "libxml2s.lib"),
+}
+
+
+def _first_artifact(root: Path, directory: str, names: tuple[str, ...]) -> str | None:
+    for name in names:
+        candidate = root / directory / name
+        if candidate.is_file():
+            return f"{directory}/{name}"
+    return None
+
+
+def windows_required_artifacts(root: Path, base: list[str] | None = None) -> list[str]:
+    required = list(base or [
+        "lib/cmake/llvm/LLVMConfig.cmake",
+        "lib/cmake/lld/LLDConfig.cmake",
+        "lib/LLVMCore.lib",
+        "lib/LLVMSupport.lib",
+        "lib/lldCommon.lib",
+        "lib/lldCOFF.lib",
+        "lib/lldWasm.lib",
+    ])
+    all_candidates = {
+        f"{WINDOWS_VCPKG_LIBRARY_DIR}/{name}"
+        for names in WINDOWS_STATIC_LIBRARY_GROUPS.values()
+        for name in names
+    }
+    required = [item for item in required if item not in all_candidates]
+    for group, names in WINDOWS_STATIC_LIBRARY_GROUPS.items():
+        resolved = _first_artifact(root, WINDOWS_VCPKG_LIBRARY_DIR, names)
+        if resolved is None:
+            fail(
+                f"static Windows SDK is missing {group}; expected one of: "
+                + ", ".join(names)
+            )
+        required.append(resolved)
+    return sorted(required)
+
+
 def require_artifacts(root: Path, required: list[str]) -> None:
-    missing = [item for item in required if not (root / item).exists()]
+    missing = [item for item in required if not (root / item).is_file()]
     if missing:
         fail("SDK is missing required artifacts:\n" + "\n".join(missing))
 
@@ -271,12 +314,12 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
             "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
             "lib/LLVMCore.lib", "lib/LLVMSupport.lib", "lib/lldCommon.lib",
             "lib/lldCOFF.lib", "lib/lldWasm.lib",
-            "vcpkg-installed/x64-windows-static/lib/zlib.lib",
-            "vcpkg-installed/x64-windows-static/lib/zstd.lib",
-            "vcpkg-installed/x64-windows-static/lib/libxml2.lib",
         ],
     }
-    required = required or default_required.get(target)
+    if not required:
+        required = default_required.get(target)
+    if target == "windows-x86_64":
+        required = windows_required_artifacts(root, required)
     if not required:
         fail(f"no required artifact contract for target {target!r}")
     output = Path(args.output_dir)

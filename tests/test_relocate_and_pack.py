@@ -266,6 +266,72 @@ class RelocateAndPackTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("output directory must not be inside", res.stderr)
 
+    def pack_windows_fixture(self, root: Path, zlib_names: tuple[str, ...], **library_names: tuple[str, ...]):
+        versions = ROOT / "toolchain.versions.json"
+        sdk = root / "sdk"
+        required = [
+            "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
+            "lib/LLVMCore.lib", "lib/LLVMSupport.lib", "lib/lldCommon.lib",
+            "lib/lldCOFF.lib", "lib/lldWasm.lib",
+        ]
+        for relative in required:
+            path = sdk / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture\n", encoding="utf-8")
+        names = {
+            "zlib": zlib_names,
+            "zstd": library_names.get("zstd", ("zstd.lib",)),
+            "libxml2": library_names.get("libxml2", ("libxml2.lib",)),
+        }
+        for names_for_group in names.values():
+            for name in names_for_group:
+                path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n", encoding="utf-8")
+        output = root / "dist"
+        result = self.run_tool(
+            "pack", "--target", "windows-x86_64", "--sdk-dir", str(sdk),
+            "--version-file", str(versions), "--tag", "test",
+            "--output-dir", str(output),
+        )
+        return sdk, output, result
+
+    def test_pack_windows_accepts_zlib_1_4_zs_lib_and_records_it(self):
+        for zlib_name in ("zs.lib", "zlib.lib", "zlibstatic.lib"):
+            with self.subTest(zlib_name=zlib_name), tempfile.TemporaryDirectory() as tmp:
+                sdk, output, result = self.pack_windows_fixture(
+                    Path(tmp), (zlib_name,),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                metadata = json.loads((sdk / "sdk-metadata.json").read_text(encoding="utf-8"))
+                artifact = f"vcpkg-installed/x64-windows-static/lib/{zlib_name}"
+                self.assertIn(artifact, metadata["required_artifacts"])
+                self.assertEqual(metadata["required_artifacts"], sorted(metadata["required_artifacts"]))
+                manifest = json.loads(
+                    (output / "windows-x86_64.manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    manifest["metadata"]["required_artifacts"],
+                    metadata["required_artifacts"],
+                )
+
+    def test_pack_windows_records_matching_zstd_and_libxml2_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk, _, result = self.pack_windows_fixture(
+                Path(tmp), ("zs.lib",), zstd=("zstd_static.lib",), libxml2=("libxml2s.lib",)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metadata = json.loads((sdk / "sdk-metadata.json").read_text(encoding="utf-8"))
+            self.assertIn("vcpkg-installed/x64-windows-static/lib/zstd_static.lib", metadata["required_artifacts"])
+            self.assertIn("vcpkg-installed/x64-windows-static/lib/libxml2s.lib", metadata["required_artifacts"])
+
+    def test_pack_windows_fails_when_no_zlib_archive_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, result = self.pack_windows_fixture(Path(tmp), ())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("static Windows SDK is missing zlib", result.stderr)
+            self.assertIn("zlib.lib, zs.lib, zlibstatic.lib", result.stderr)
+
     def test_sanitized_cmake_config_resolves_in_spaced_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "consumer prefix with spaces"

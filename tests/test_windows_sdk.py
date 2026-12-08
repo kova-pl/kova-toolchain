@@ -33,11 +33,13 @@ class WindowsSdkContractTests(unittest.TestCase):
             "lib/lldCOFF.lib",
             "lib/lldCommon.lib",
             "lib/lldWasm.lib",
-            "vcpkg-installed/x64-windows-static/lib/zlib.lib",
-            "vcpkg-installed/x64-windows-static/lib/zstd.lib",
-            "vcpkg-installed/x64-windows-static/lib/libxml2.lib",
         ):
             self.assertIn(item, script)
+        for item in ("zlib.lib", "zs.lib", "zlibstatic.lib", "zstd_static.lib", "libxml2s.lib"):
+            self.assertIn(item, script)
+        self.assertIn("required_static_library_groups", script)
+        self.assertIn("Show-VcpkgLibraryDiagnostics", script)
+        self.assertIn("Static vcpkg libraries under", script)
         self.assertIn("dynamic CRT", script)
         self.assertIn("MultiThreaded(Debug)?DLL", script)
         self.assertIn("[switch]$PrintPlan", script)
