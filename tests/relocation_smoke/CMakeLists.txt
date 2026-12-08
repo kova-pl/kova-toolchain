@@ -21,12 +21,27 @@ set(ZLIB_ROOT "${KOVA_SDK_DIR}" CACHE PATH "Static zlib in the relocatable SDK")
 set(zstd_DIR "${KOVA_SDK_DIR}/lib/cmake/zstd" CACHE PATH "Static zstd in the relocatable SDK")
 if(KOVA_TARGET STREQUAL "windows-x86_64")
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
-  list(PREPEND CMAKE_PREFIX_PATH "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static")
-  set(ZLIB_ROOT "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static"
-      CACHE PATH "Static zlib in the relocatable SDK" FORCE)
-  if(EXISTS "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/share/zstd")
-    set(zstd_DIR "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/share/zstd"
-        CACHE PATH "Static zstd in the relocatable SDK" FORCE)
+  set(KOVA_VCPKG_DIR "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static")
+  list(PREPEND CMAKE_PREFIX_PATH "${KOVA_VCPKG_DIR}")
+  set(ZLIB_ROOT "${KOVA_VCPKG_DIR}" CACHE PATH "Static zlib in the relocatable SDK" FORCE)
+
+  # LLVMConfig.cmake clears ZLIB_ROOT before it calls find_package(ZLIB).
+  find_library(KOVA_ZLIB_STATIC NAMES zlib.lib libzs.lib zs.lib zlibstatic.lib
+    PATHS "${KOVA_VCPKG_DIR}/lib" NO_DEFAULT_PATH)
+  set(ZLIB_LIBRARY "${KOVA_ZLIB_STATIC}" CACHE FILEPATH "" FORCE)
+  set(ZLIB_INCLUDE_DIR "${KOVA_VCPKG_DIR}/include" CACHE PATH "" FORCE)
+
+  if(IS_DIRECTORY "${KOVA_VCPKG_DIR}/share/zstd")
+    set(zstd_DIR "${KOVA_VCPKG_DIR}/share/zstd" CACHE PATH "" FORCE)
+  endif()
+
+  find_library(KOVA_LIBXML2_STATIC NAMES libxml2.lib libxml2s.lib
+    PATHS "${KOVA_VCPKG_DIR}/lib" NO_DEFAULT_PATH)
+  set(LIBXML2_LIBRARY "${KOVA_LIBXML2_STATIC}" CACHE FILEPATH "" FORCE)
+  if(IS_DIRECTORY "${KOVA_VCPKG_DIR}/include/libxml2")
+    set(LIBXML2_INCLUDE_DIR "${KOVA_VCPKG_DIR}/include/libxml2" CACHE PATH "" FORCE)
+  else()
+    set(LIBXML2_INCLUDE_DIR "${KOVA_VCPKG_DIR}/include" CACHE PATH "" FORCE)
   endif()
 endif()
 
@@ -47,9 +62,11 @@ elseif(KOVA_TARGET STREQUAL "windows-x86_64")
   set(KOVA_NATIVE_LLD_ARCHIVE lldCOFF.lib)
 endif()
 
-find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib zs.lib zlibstatic.lib
-  PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
-  NO_DEFAULT_PATH)
+if(NOT KOVA_TARGET STREQUAL "windows-x86_64")
+  find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib zs.lib zlibstatic.lib
+    PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
+    NO_DEFAULT_PATH)
+endif()
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
   find_library(KOVA_ZSTD_STATIC NAMES libzstd.a zstd_static.lib
     PATHS "${KOVA_SDK_DIR}/lib" NO_DEFAULT_PATH)
@@ -112,4 +129,10 @@ elseif(KOVA_TARGET STREQUAL "macos-arm64")
   target_link_options(kova_relocation_smoke PRIVATE "-nostdlib++")
   target_link_libraries(kova_relocation_smoke PRIVATE
     "${KOVA_SDK_DIR}/lib/libc++.a" "${KOVA_SDK_DIR}/lib/libc++abi.a")
+elseif(KOVA_TARGET STREQUAL "windows-x86_64")
+  foreach(archive IN ITEMS iconv.lib charset.lib)
+    if(EXISTS "${KOVA_VCPKG_DIR}/lib/${archive}")
+      target_link_libraries(kova_relocation_smoke PRIVATE "${KOVA_VCPKG_DIR}/lib/${archive}")
+    endif()
+  endforeach()
 endif()

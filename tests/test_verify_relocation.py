@@ -309,6 +309,83 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             configure = commands[0]
             self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", configure)
 
+    def test_windows_smoke_configures_with_relocated_vcpkg_dependencies(self):
+        cases = (
+            ("libxml2.lib", "include/libxml2", ("iconv.lib", "charset.lib")),
+            ("libxml2s.lib", "include", ()),
+        )
+        for libxml2, xml_include, optional_libraries in cases:
+            with self.subTest(libxml2=libxml2), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sdk = root / "relocated SDK"
+                build = root / "build"
+                vcpkg = sdk / "vcpkg-installed/x64-windows-static"
+                library_names_file = root / "windows-library-names.cmake"
+                files = {
+                    library_names_file: (
+                        'set(CMAKE_FIND_LIBRARY_PREFIXES "")\n'
+                        'set(CMAKE_FIND_LIBRARY_SUFFIXES ".lib")\n'
+                    ),
+                    sdk / "lib/cmake/llvm/LLVMConfig.cmake": (
+                        "set(ZLIB_ROOT )\n"
+                        "find_package(ZLIB REQUIRED MODULE)\n"
+                        'if(NOT EXISTS "${zstd_DIR}/zstdConfig.cmake")\n'
+                        '  message(FATAL_ERROR "Missing relocated zstd_DIR before LLVM lookup")\n'
+                        "endif()\n"
+                        "find_package(zstd REQUIRED)\n"
+                        "find_package(LibXml2 REQUIRED MODULE)\n"
+                        "add_library(LLVMCore INTERFACE IMPORTED)\n"
+                        "add_library(LLVMSupport INTERFACE IMPORTED)\n"
+                        "target_link_libraries(LLVMSupport INTERFACE\n"
+                        "  ZLIB::ZLIB zstd::libzstd_static LibXml2::LibXml2)\n"
+                    ),
+                    sdk / "lib/cmake/lld/LLDConfig.cmake": (
+                        "foreach(target IN ITEMS lldCommon lldCOFF lldWasm)\n"
+                        "  add_library(${target} INTERFACE IMPORTED)\n"
+                        "endforeach()\n"
+                        "function(record_smoke_links)\n"
+                        "  get_target_property(links kova_relocation_smoke LINK_LIBRARIES)\n"
+                        '  file(WRITE "${CMAKE_BINARY_DIR}/smoke-links.txt" "${links}")\n'
+                        "endfunction()\n"
+                        "cmake_language(DEFER CALL record_smoke_links)\n"
+                    ),
+                    vcpkg / "share/zstd/zstdConfig.cmake": "add_library(zstd::libzstd_static INTERFACE IMPORTED)\n",
+                    vcpkg / "include/zlib.h": '#define ZLIB_VERSION "1.4.0"\n',
+                    vcpkg / xml_include / "libxml/xpath.h": "",
+                }
+                library_names = ("libzs.lib", "zstd.lib", libxml2, *optional_libraries)
+                files.update({vcpkg / "lib" / name: "" for name in library_names})
+                for file, contents in files.items():
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(contents, encoding="utf-8")
+
+                hints = {
+                    "ZLIB_LIBRARY:FILEPATH": vcpkg / "lib/libzs.lib",
+                    "ZLIB_INCLUDE_DIR:PATH": vcpkg / "include",
+                    "zstd_DIR:PATH": vcpkg / "share/zstd",
+                    "LIBXML2_LIBRARY:FILEPATH": vcpkg / "lib" / libxml2,
+                    "LIBXML2_INCLUDE_DIR:PATH": vcpkg / xml_include,
+                }
+                configure = subprocess.run(
+                    [
+                        "cmake", "-S", str(ROOT / "tests/relocation_smoke"), "-B", str(build),
+                        f"-DKOVA_SDK_DIR={sdk.as_posix()}", "-DKOVA_TARGET=windows-x86_64",
+                        f"-DCMAKE_PROJECT_INCLUDE={library_names_file.as_posix()}",
+                        *(f"-D{key}={sdk.as_posix()}/stale" for key in hints),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
+                cache = (build / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
+                for key, path in hints.items():
+                    self.assertIn(f"{key}={path.as_posix()}", cache)
+                links = (build / "smoke-links.txt").read_text(encoding="utf-8").split(";")
+                linked_archives = ("libzs.lib", "zstd.lib", *optional_libraries)
+                self.assertEqual(links, [
+                    "LLVMCore", "LLVMSupport", "lldCommon", "lldCOFF", "lldWasm",
+                    *((vcpkg / "lib" / name).as_posix() for name in linked_archives),
+                ])
+
     def test_smoke_cmake_contains_platform_relocation_flags(self):
         cmake = (ROOT / "tests" / "relocation_smoke" / "CMakeLists.txt").read_text(encoding="utf-8")
         expected = (
