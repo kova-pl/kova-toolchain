@@ -185,7 +185,11 @@ def build_smoke(sdk: Path, target: str, work: Path) -> Path:
             f"-DCMAKE_C_COMPILER_TARGET={triple}",
             f"-DCMAKE_CXX_COMPILER_TARGET={triple}",
             f"-DCMAKE_SYSROOT={sdk / 'sysroot'}",
+            "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+            "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static",
         ])
+    elif target == "macos-arm64":
+        command.append("-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0")
     run_checked(command, ROOT)
     run_checked(["cmake", "--build", str(build), "--config", "Release"], ROOT)
     exe_name = "kova_relocation_smoke.exe" if target == "windows-x86_64" else "kova_relocation_smoke"

@@ -268,6 +268,66 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
         self.assertIsNotNone(compiler_define)
         self.assertEqual(cmake.count("KOVA_SMOKE_HAS_OPENSSL"), 1)
 
+    def test_build_smoke_uses_musl_static_probe_and_link_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "consumer prefix with spaces" / "sdk"
+            work = Path(tmp) / "work"
+            commands = []
+
+            def run(command, cwd=None, env=None):
+                commands.append(command)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with mock.patch.object(verify_relocation, "cmake_compiler", return_value=("clang-23", "clang++-23")), \
+                    mock.patch.object(verify_relocation, "run_checked", side_effect=run):
+                with self.assertRaises(SystemExit):
+                    verify_relocation.build_smoke(sdk, "linux-aarch64", work)
+            configure = commands[0]
+            self.assertIn("-DCMAKE_C_COMPILER_TARGET=aarch64-unknown-linux-musl", configure)
+            self.assertIn("-DCMAKE_CXX_COMPILER_TARGET=aarch64-unknown-linux-musl", configure)
+            self.assertIn(f"-DCMAKE_SYSROOT={sdk / 'sysroot'}", configure)
+            self.assertIn("-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", configure)
+            self.assertIn(
+                "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static",
+                configure,
+            )
+
+    def test_build_smoke_sets_macos_deployment_target_at_configure_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "consumer prefix with spaces" / "sdk"
+            work = Path(tmp) / "work"
+            commands = []
+
+            def run(command, cwd=None, env=None):
+                commands.append(command)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with mock.patch.object(verify_relocation, "cmake_compiler", return_value=("clang", "clang++")), \
+                    mock.patch.object(verify_relocation, "run_checked", side_effect=run):
+                with self.assertRaises(SystemExit):
+                    verify_relocation.build_smoke(sdk, "macos-arm64", work)
+            configure = commands[0]
+            self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", configure)
+
+    def test_smoke_cmake_contains_platform_relocation_flags(self):
+        cmake = (ROOT / "tests" / "relocation_smoke" / "CMakeLists.txt").read_text(encoding="utf-8")
+        expected = (
+            "-fuse-ld=lld",
+            "--rtlib=compiler-rt",
+            "--unwindlib=none",
+            "-nostdinc++",
+            "zs.lib",
+            "zlibstatic.lib",
+            "vcpkg-installed/x64-windows-static",
+        )
+        for value in expected:
+            self.assertIn(value, cmake)
+        self.assertIn("CMAKE_OSX_DEPLOYMENT_TARGET", cmake)
+        project = cmake.index("project(kova_relocation_smoke LANGUAGES C CXX)")
+        deployment = cmake.index("set(CMAKE_OSX_DEPLOYMENT_TARGET")
+        self.assertLess(deployment, project)
+        self.assertIn("SYSTEM BEFORE PRIVATE", cmake)
+
     def test_verifier_detects_windows_path_variants_without_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk = Path(tmp) / "sdk"

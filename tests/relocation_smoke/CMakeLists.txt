@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
+
+if(DEFINED KOVA_TARGET AND KOVA_TARGET STREQUAL "macos-arm64")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
+
 project(kova_relocation_smoke LANGUAGES C CXX)
 
 if(NOT DEFINED KOVA_SDK_DIR)
@@ -16,6 +21,13 @@ set(ZLIB_ROOT "${KOVA_SDK_DIR}" CACHE PATH "Static zlib in the relocatable SDK")
 set(zstd_DIR "${KOVA_SDK_DIR}/lib/cmake/zstd" CACHE PATH "Static zstd in the relocatable SDK")
 if(KOVA_TARGET STREQUAL "windows-x86_64")
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  list(PREPEND CMAKE_PREFIX_PATH "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static")
+  set(ZLIB_ROOT "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static"
+      CACHE PATH "Static zlib in the relocatable SDK" FORCE)
+  if(EXISTS "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/share/zstd")
+    set(zstd_DIR "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/share/zstd"
+        CACHE PATH "Static zstd in the relocatable SDK" FORCE)
+  endif()
 endif()
 
 find_package(LLVM REQUIRED CONFIG)
@@ -35,7 +47,7 @@ elseif(KOVA_TARGET STREQUAL "windows-x86_64")
   set(KOVA_NATIVE_LLD_ARCHIVE lldCOFF.lib)
 endif()
 
-find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib
+find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib zs.lib zlibstatic.lib
   PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
   NO_DEFAULT_PATH)
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
@@ -79,20 +91,24 @@ if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
   endif()
   target_compile_options(kova_relocation_smoke PRIVATE
     "--target=${KOVA_MUSL_TARGET}" "--sysroot=${KOVA_MUSL_SYSROOT}")
+  target_include_directories(kova_relocation_smoke SYSTEM BEFORE PRIVATE
+    "${KOVA_SDK_DIR}/include/c++/v1")
   target_compile_options(kova_relocation_smoke PRIVATE
-    "-isystem${KOVA_SDK_DIR}/include/c++/v1" -D_LIBCPP_HAS_MUSL_LIBC=1)
+    "$<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>" -D_LIBCPP_HAS_MUSL_LIBC=1)
   target_link_options(kova_relocation_smoke PRIVATE
     "--target=${KOVA_MUSL_TARGET}" "--sysroot=${KOVA_MUSL_SYSROOT}"
+    "-fuse-ld=lld" "--rtlib=compiler-rt" "--unwindlib=none"
     "-nostdlib++" "-static" "-no-pie" "-Wl,-z,stack-size=8388608"
     "-L${KOVA_MUSL_SYSROOT}/lib" "-L${KOVA_SDK_DIR}/lib")
   target_link_libraries(kova_relocation_smoke PRIVATE
+    "${KOVA_SDK_DIR}/lib/libssl.a" "${KOVA_SDK_DIR}/lib/libcrypto.a"
     "${KOVA_SDK_DIR}/lib/libc++.a" "${KOVA_SDK_DIR}/lib/libc++abi.a"
-    "${KOVA_SDK_DIR}/lib/libunwind.a" "${KOVA_SDK_DIR}/lib/libssl.a"
-    "${KOVA_SDK_DIR}/lib/libcrypto.a" "${KOVA_ZLIB_STATIC}")
+    "${KOVA_SDK_DIR}/lib/libunwind.a" "${KOVA_ZLIB_STATIC}")
 elseif(KOVA_TARGET STREQUAL "macos-arm64")
-  set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0")
-  target_compile_options(kova_relocation_smoke PRIVATE "-nostdinc++")
-  target_include_directories(kova_relocation_smoke PRIVATE "${KOVA_SDK_DIR}/include/c++/v1")
+  target_include_directories(kova_relocation_smoke SYSTEM BEFORE PRIVATE
+    "${KOVA_SDK_DIR}/include/c++/v1")
+  target_compile_options(kova_relocation_smoke PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>")
   target_link_options(kova_relocation_smoke PRIVATE "-nostdlib++")
   target_link_libraries(kova_relocation_smoke PRIVATE
     "${KOVA_SDK_DIR}/lib/libc++.a" "${KOVA_SDK_DIR}/lib/libc++abi.a")
