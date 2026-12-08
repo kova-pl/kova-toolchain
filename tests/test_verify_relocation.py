@@ -58,6 +58,8 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
         with mock.patch.object(verify_relocation.shutil, "which", side_effect=lambda name: {
             "clang-23": "/usr/bin/clang-23",
             "clang++-23": "/usr/bin/clang++-23",
+            "/custom/clang": "/custom/clang",
+            "/custom/clang++": "/custom/clang++",
         }.get(name)):
             self.assertEqual(
                 verify_relocation.cmake_compiler(
@@ -65,6 +67,79 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 ),
                 ("/custom/clang", "/custom/clang++"),
             )
+
+    def test_linux_rejects_non_clang_environment_compilers(self):
+        compilers = {
+            "clang-23": "/usr/bin/clang-23",
+            "clang++-23": "/usr/bin/clang++-23",
+            "clang": "/usr/bin/clang",
+            "clang++": "/usr/bin/clang++",
+            "gcc": "/usr/bin/gcc",
+            "g++": "/usr/bin/g++",
+            "cc": "/usr/bin/cc",
+            "c++": "/usr/bin/c++",
+            "x86_64-linux-gnu-gcc": "/usr/bin/x86_64-linux-gnu-gcc",
+            "x86_64-linux-gnu-g++": "/usr/bin/x86_64-linux-gnu-g++",
+        }
+        with mock.patch.object(
+            verify_relocation.shutil, "which", side_effect=compilers.get
+        ):
+            for cc, cxx in (
+                ("gcc", "g++"),
+                ("cc", "c++"),
+                ("x86_64-linux-gnu-gcc", "x86_64-linux-gnu-g++"),
+                ("/usr/bin/gcc", "/usr/bin/g++"),
+            ):
+                with self.subTest(cc=cc, cxx=cxx):
+                    self.assertEqual(
+                        verify_relocation.cmake_compiler(
+                            "linux-x86_64", {"CC": cc, "CXX": cxx}
+                        ),
+                        ("/usr/bin/clang-23", "/usr/bin/clang++-23"),
+                    )
+
+    def test_linux_clang_environment_compilers_must_resolve(self):
+        with mock.patch.object(verify_relocation.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(
+                SystemExit,
+                "Linux relocation verification requires clang and clang++",
+            ):
+                verify_relocation.cmake_compiler(
+                    "linux-x86_64",
+                    {"CC": "/missing/clang-23", "CXX": "/missing/clang++-23"},
+                )
+
+    def test_linux_missing_clang_fails_closed(self):
+        with mock.patch.object(verify_relocation.shutil, "which", return_value=None):
+            with self.assertRaises(SystemExit) as caught:
+                verify_relocation.cmake_compiler("linux-x86_64", {})
+            self.assertEqual(
+                str(caught.exception),
+                "error: Linux relocation verification requires clang and clang++ "
+                "(e.g. clang-23 / clang++-23)",
+            )
+            with self.assertRaisesRegex(
+                SystemExit,
+                "Linux relocation verification requires clang and clang++",
+            ):
+                verify_relocation.cmake_compiler(
+                    "linux-x86_64", {"CC": "gcc", "CXX": "g++"}
+                )
+
+    def test_is_clang_compiler_matches_basename_prefix_case_insensitively(self):
+        for value in (
+            "clang",
+            "clang-23",
+            "clang++",
+            "clang++-23",
+            "/opt/llvm/bin/CLANG-23",
+            r"C:\LLVM\bin\Clang++.exe",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(verify_relocation._is_clang_compiler(value))
+        for value in ("gcc", "g++", "cc", "c++", "x86_64-linux-gnu-gcc", "/usr/bin/gcc"):
+            with self.subTest(value=value):
+                self.assertFalse(verify_relocation._is_clang_compiler(value))
 
     def test_refuses_when_producer_prefix_still_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
