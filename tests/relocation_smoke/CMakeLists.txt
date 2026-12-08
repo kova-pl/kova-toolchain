@@ -35,6 +35,24 @@ if(KOVA_TARGET STREQUAL "windows-x86_64")
     set(zstd_DIR "${KOVA_VCPKG_DIR}/share/zstd" CACHE PATH "" FORCE)
   endif()
 
+  # LLVMConfig.cmake probes zstd with MODULE mode, which can bypass vcpkg's
+  # CONFIG target. Load the CONFIG package before LLVMExports references it.
+  if(EXISTS "${KOVA_VCPKG_DIR}/share/zstd/zstdConfig.cmake")
+    find_package(zstd CONFIG REQUIRED
+      PATHS "${KOVA_VCPKG_DIR}/share/zstd"
+      NO_DEFAULT_PATH)
+  endif()
+  if(NOT TARGET zstd::libzstd_static)
+    find_library(KOVA_ZSTD_STATIC NAMES zstd.lib zstd_static.lib
+      PATHS "${KOVA_VCPKG_DIR}/lib" NO_DEFAULT_PATH)
+    if(NOT KOVA_ZSTD_STATIC)
+      message(FATAL_ERROR "static zstd not found under ${KOVA_VCPKG_DIR}/lib")
+    endif()
+    add_library(zstd::libzstd_static STATIC IMPORTED GLOBAL)
+    set_target_properties(zstd::libzstd_static PROPERTIES
+      IMPORTED_LOCATION "${KOVA_ZSTD_STATIC}")
+  endif()
+
   find_library(KOVA_LIBXML2_STATIC NAMES libxml2.lib libxml2s.lib
     PATHS "${KOVA_VCPKG_DIR}/lib" NO_DEFAULT_PATH)
   set(LIBXML2_LIBRARY "${KOVA_LIBXML2_STATIC}" CACHE FILEPATH "" FORCE)

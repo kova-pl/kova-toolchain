@@ -311,22 +311,41 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
 
     def test_windows_smoke_configures_with_relocated_vcpkg_dependencies(self):
         cases = (
-            ("libxml2.lib", "include/libxml2", ("iconv.lib", "charset.lib")),
-            ("libxml2s.lib", "include", ()),
+            ("config", "libxml2.lib", "include/libxml2", ("iconv.lib", "charset.lib")),
+            ("fallback", "libxml2s.lib", "include", ()),
         )
-        for libxml2, xml_include, optional_libraries in cases:
-            with self.subTest(libxml2=libxml2), tempfile.TemporaryDirectory() as tmp:
+        for zstd_target, libxml2, xml_include, optional_libraries in cases:
+            with self.subTest(zstd_target=zstd_target), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 sdk = root / "relocated SDK"
                 build = root / "build"
                 vcpkg = sdk / "vcpkg-installed/x64-windows-static"
                 library_names_file = root / "windows-library-names.cmake"
+                zstd_config = (
+                    "if(TARGET zstd::libzstd)\n"
+                    "  return()\n"
+                    "endif()\n"
+                    'file(WRITE "${CMAKE_BINARY_DIR}/zstd-config-loaded.txt" "loaded\\n")\n'
+                    "add_library(zstd::libzstd STATIC IMPORTED)\n"
+                    f'set_target_properties(zstd::libzstd PROPERTIES IMPORTED_LOCATION "{(vcpkg / "lib/zstd.lib").as_posix()}")\n'
+                )
+                if zstd_target == "config":
+                    zstd_config += (
+                        "add_library(zstd::libzstd_static STATIC IMPORTED)\n"
+                        f'set_target_properties(zstd::libzstd_static PROPERTIES IMPORTED_LOCATION "{(vcpkg / "lib/zstd.lib").as_posix()}")\n'
+                    )
                 files = {
                     library_names_file: (
                         'set(CMAKE_FIND_LIBRARY_PREFIXES "")\n'
                         'set(CMAKE_FIND_LIBRARY_SUFFIXES ".lib")\n'
                     ),
                     sdk / "lib/cmake/llvm/LLVMConfig.cmake": (
+                        'if(NOT EXISTS "${CMAKE_BINARY_DIR}/zstd-config-loaded.txt")\n'
+                        '  message(FATAL_ERROR "zstd CONFIG was not loaded before LLVMConfig")\n'
+                        "endif()\n"
+                        "if(NOT TARGET zstd::libzstd_static)\n"
+                        '  message(FATAL_ERROR "zstd::libzstd_static was not defined before LLVMConfig")\n'
+                        "endif()\n"
                         "set(ZLIB_ROOT )\n"
                         "find_package(ZLIB REQUIRED MODULE)\n"
                         'if(NOT EXISTS "${zstd_DIR}/zstdConfig.cmake")\n'
@@ -349,7 +368,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                         "endfunction()\n"
                         "cmake_language(DEFER CALL record_smoke_links)\n"
                     ),
-                    vcpkg / "share/zstd/zstdConfig.cmake": "add_library(zstd::libzstd_static INTERFACE IMPORTED)\n",
+                    vcpkg / "share/zstd/zstdConfig.cmake": zstd_config,
                     vcpkg / "include/zlib.h": '#define ZLIB_VERSION "1.4.0"\n',
                     vcpkg / xml_include / "libxml/xpath.h": "",
                 }
@@ -376,6 +395,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
+                self.assertTrue((build / "zstd-config-loaded.txt").exists())
                 cache = (build / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
                 for key, path in hints.items():
                     self.assertIn(f"{key}={path.as_posix()}", cache)
@@ -396,6 +416,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             "zs.lib",
             "zlibstatic.lib",
             "vcpkg-installed/x64-windows-static",
+            "find_package(zstd CONFIG REQUIRED",
         )
         for value in expected:
             self.assertIn(value, cmake)
