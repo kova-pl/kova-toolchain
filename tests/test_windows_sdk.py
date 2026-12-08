@@ -71,7 +71,7 @@ class WindowsSdkContractTests(unittest.TestCase):
             "lib/lldWasm.lib",
         ):
             self.assertIn(item, script)
-        for item in ("zlib.lib", "zs.lib", "zlibstatic.lib", "zstd_static.lib", "libxml2s.lib"):
+        for item in ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib", "zstd_static.lib", "libxml2s.lib"):
             self.assertIn(item, script)
         self.assertIn("required_static_library_groups", script)
         self.assertIn("Show-VcpkgLibraryDiagnostics", script)
@@ -94,12 +94,12 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertEqual(plan["static_crt"], "MultiThreaded")
         self.assertIn("vcpkg_packages", plan)
         groups = {item["name"]: item for item in plan["required_static_library_groups"]}
-        self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "zs.lib", "zlibstatic.lib"])
+        self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"])
         self.assertEqual(groups["zstd"]["accepted"], ["zstd.lib", "zstd_static.lib"])
         self.assertEqual(groups["libxml2"]["accepted"], ["libxml2.lib", "libxml2s.lib"])
 
     def test_verify_only_accepts_zlib_1_4_and_legacy_archive_names(self):
-        for zlib_name in ("zs.lib", "zlib.lib"):
+        for zlib_name in ("libzs.lib", "zs.lib", "zlib.lib"):
             with self.subTest(zlib_name=zlib_name), tempfile.TemporaryDirectory() as tmp:
                 sdk = self.create_sdk(
                     Path(tmp),
@@ -139,7 +139,7 @@ class WindowsSdkContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             output = result.stdout + result.stderr
             self.assertIn("missing zlib", output)
-            for name in ("zlib.lib", "zs.lib", "zlibstatic.lib"):
+            for name in ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"):
                 self.assertIn(name, output)
             self.assertIn("libxml2.lib", output)
 

@@ -191,7 +191,7 @@ def metadata_for(target: str, tag: str, versions: dict, sdk_dir: Path, required:
 
 WINDOWS_VCPKG_LIBRARY_DIR = "vcpkg-installed/x64-windows-static/lib"
 WINDOWS_STATIC_LIBRARY_GROUPS = {
-    "zlib": ("zlib.lib", "zs.lib", "zlibstatic.lib"),
+    "zlib": ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"),
     "zstd": ("zstd.lib", "zstd_static.lib"),
     "libxml2": ("libxml2.lib", "libxml2s.lib"),
 }

@@ -48,7 +48,7 @@ $requiredStaticLibraries = @(
     [ordered]@{
         name = 'zlib'
         directory = 'vcpkg-installed/x64-windows-static/lib'
-        accepted = @('zlib.lib', 'zs.lib', 'zlibstatic.lib')
+        accepted = @('zlib.lib', 'libzs.lib', 'zs.lib', 'zlibstatic.lib')
     },
     [ordered]@{
         name = 'zstd'

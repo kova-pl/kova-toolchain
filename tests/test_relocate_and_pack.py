@@ -296,8 +296,8 @@ class RelocateAndPackTests(unittest.TestCase):
         )
         return sdk, output, result
 
-    def test_pack_windows_accepts_zlib_1_4_zs_lib_and_records_it(self):
-        for zlib_name in ("zs.lib", "zlib.lib", "zlibstatic.lib"):
+    def test_pack_windows_accepts_zlib_archive_variants_and_records_them(self):
+        for zlib_name in ("libzs.lib", "zs.lib", "zlib.lib", "zlibstatic.lib"):
             with self.subTest(zlib_name=zlib_name), tempfile.TemporaryDirectory() as tmp:
                 sdk, output, result = self.pack_windows_fixture(
                     Path(tmp), (zlib_name,),
@@ -330,7 +330,7 @@ class RelocateAndPackTests(unittest.TestCase):
             _, _, result = self.pack_windows_fixture(Path(tmp), ())
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("static Windows SDK is missing zlib", result.stderr)
-            self.assertIn("zlib.lib, zs.lib, zlibstatic.lib", result.stderr)
+            self.assertIn("zlib.lib, libzs.lib, zs.lib, zlibstatic.lib", result.stderr)
 
     def test_sanitized_cmake_config_resolves_in_spaced_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:
