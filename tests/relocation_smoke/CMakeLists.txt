@@ -70,6 +70,7 @@ target_link_libraries(kova_relocation_smoke PRIVATE
   ${KOVA_LINK_LIBS} ${KOVA_ZLIB_STATIC} ${KOVA_ZSTD_STATIC})
 
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
+  target_compile_definitions(kova_relocation_smoke PRIVATE KOVA_SMOKE_HAS_OPENSSL=1)
   set(KOVA_MUSL_SYSROOT "${KOVA_SDK_DIR}/sysroot")
   if(KOVA_TARGET STREQUAL "linux-x86_64")
     set(KOVA_MUSL_TARGET "x86_64-unknown-linux-musl")

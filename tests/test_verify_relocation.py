@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,31 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("forbidden shared libraries", res.stderr)
+
+    def test_smoke_openssl_dependency_is_linux_only(self):
+        main = (ROOT / "tests" / "relocation_smoke" / "main.cpp").read_text(encoding="utf-8")
+        cmake = (ROOT / "tests" / "relocation_smoke" / "CMakeLists.txt").read_text(encoding="utf-8")
+        include_guard = re.fullmatch(
+            r'.*?#if defined\(KOVA_SMOKE_HAS_OPENSSL\)\n#include <openssl/sha\.h>\n#endif\n.*',
+            main,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(include_guard)
+        self.assertIn(
+            "#if defined(KOVA_SMOKE_HAS_OPENSSL)\n"
+            "  unsigned char digest[SHA256_DIGEST_LENGTH];\n"
+            "  SHA256(",
+            main,
+        )
+        self.assertIn('#else\n  std::puts("openssl-smoke=disabled");', main)
+        self.assertNotRegex(main, r"#include <openssl/sha\.h>\n\n")
+        compiler_define = re.search(
+            r'if\(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64"\)\n'
+            r'\s+target_compile_definitions\(kova_relocation_smoke PRIVATE KOVA_SMOKE_HAS_OPENSSL=1\)',
+            cmake,
+        )
+        self.assertIsNotNone(compiler_define)
+        self.assertEqual(cmake.count("KOVA_SMOKE_HAS_OPENSSL"), 1)
 
 
 if __name__ == "__main__":
