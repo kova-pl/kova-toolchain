@@ -118,7 +118,17 @@ def assert_linux_static_layout(sdk: Path) -> None:
 
 
 def run_checked(command: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
-    result = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        check=False,
+    )
     if result.returncode != 0:
         fail(f"command failed ({result.returncode}): {' '.join(command)}\n{result.stdout[-8000:]}")
     return result

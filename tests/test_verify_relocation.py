@@ -26,6 +26,18 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
 
+    def test_run_checked_decodes_output_as_utf8_with_replacement(self):
+        completed = subprocess.CompletedProcess(["tool"], 0, stdout="ok")
+        with mock.patch.object(
+            verify_relocation.subprocess, "run", return_value=completed
+        ) as run:
+            result = verify_relocation.run_checked(["tool"], ROOT)
+        self.assertIs(result, completed)
+        _, kwargs = run.call_args
+        self.assertTrue(kwargs["text"])
+        self.assertEqual(kwargs["encoding"], "utf-8")
+        self.assertEqual(kwargs["errors"], "replace")
+
     def test_linux_compiler_selection_prefers_clang_23_then_clang(self):
         with mock.patch.object(verify_relocation.shutil, "which", side_effect=lambda name: {
             "clang-23": "/usr/bin/clang-23",
