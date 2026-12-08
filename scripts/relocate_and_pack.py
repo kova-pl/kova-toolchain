@@ -51,7 +51,9 @@ def resolve_prefixes(root: Path, prefixes: list[str]) -> list[str]:
         if not candidate:
             fail("prefix must not be empty")
         path = Path(candidate)
-        if path.is_absolute():
+        if len(candidate) >= 2 and candidate[1] == ":" and candidate[0].isalpha():
+            variants = [candidate, candidate.rstrip("/\\")]
+        elif path.is_absolute():
             variants = [candidate, candidate.rstrip("/\\"), str(path.resolve())]
         else:
             variants = [str((root / candidate).resolve()), str(root / candidate)]
@@ -61,6 +63,21 @@ def resolve_prefixes(root: Path, prefixes: list[str]) -> list[str]:
             if normalized and normalized not in resolved:
                 resolved.append(normalized)
     return sorted(resolved, key=len, reverse=True)
+
+
+def prefix_variants(prefix: str) -> list[str]:
+    raw = prefix.rstrip("/\\")
+    if not raw:
+        return []
+    raw = raw.replace("\\\\", "\\")
+    forward = raw.replace("\\", "/")
+    backslash = forward.replace("/", "\\")
+    escaped = backslash.replace("\\", "\\\\")
+    variants = [raw, forward, backslash, escaped]
+    if len(forward) >= 2 and forward[1] in ":\\/" and forward[0].isalpha():
+        variants.extend(value[0].upper() + value[1:] for value in variants if value[0].islower())
+        variants.extend(value[0].lower() + value[1:] for value in variants if value[0].isupper())
+    return sorted({value for value in variants if value}, key=len, reverse=True)
 
 
 def is_text_file(path: Path) -> bool:
@@ -100,20 +117,21 @@ def sanitize_file(path: Path, root: Path, prefixes: list[str], rewritten: dict[s
         return
     relative = path.relative_to(root)
     replacement_root = replacement_for(relative)
-    new_text = text.replace("\\", "/")
+    new_text = text
     changed = False
     for prefix in prefixes:
-        if prefix not in new_text:
-            continue
-        new_text = new_text.replace(prefix, replacement_root)
-        rewritten[str(relative)] = rewritten.get(str(relative), 0) + 1
-        changed = True
+        for variant in prefix_variants(prefix):
+            if variant not in new_text:
+                continue
+            new_text = new_text.replace(variant, replacement_root)
+            rewritten[str(relative)] = rewritten.get(str(relative), 0) + 1
+            changed = True
     if changed:
         path.write_text(new_text, encoding="utf-8")
 
 
 def scan_leaks(root: Path, prefixes: list[str], extra: list[str] | None = None) -> list[str]:
-    needles = prefixes + (extra or [])
+    needles = [variant for prefix in prefixes + (extra or []) for variant in prefix_variants(prefix)]
     leaks: list[str] = []
     for path in iter_files(root):
         if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in TEXT_NAMES:

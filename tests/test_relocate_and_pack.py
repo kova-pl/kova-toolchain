@@ -173,6 +173,73 @@ class RelocateAndPackTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
 
+    def test_sanitize_detects_windows_path_variants(self):
+        variants = (
+            r"C:\runner\producer-sdk",
+            "C:/runner/producer-sdk",
+            "C:\\\\runner\\\\producer-sdk",
+        )
+        for variant in variants:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                sdk = Path(tmp) / "sdk"
+                sdk.mkdir()
+                (sdk / "config.h").write_text(
+                    f'#define PRODUCER "{variant}"\n', encoding="utf-8"
+                )
+                res = self.run_tool(
+                    "sanitize", "--sdk-dir", str(sdk),
+                    "--producer-prefix", "C:/runner/producer-sdk",
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("producer paths remain", res.stderr)
+
+    def test_sanitize_detects_json_escaped_windows_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "metadata.json").write_text(
+                json.dumps({"producer": r"C:\runner\producer-sdk"}) + "\n", encoding="utf-8"
+            )
+            res = self.run_tool(
+                "sanitize", "--sdk-dir", str(sdk),
+                "--producer-prefix", "C:/runner/producer-sdk",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("producer paths remain", res.stderr)
+
+    def test_sanitize_detects_drive_letter_case_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "config.h").write_text(
+                '#define PRODUCER "c:/runner/producer-sdk"\n', encoding="utf-8"
+            )
+            res = self.run_tool(
+                "sanitize", "--sdk-dir", str(sdk),
+                "--producer-prefix", "C:/runner/producer-sdk",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("producer paths remain", res.stderr)
+
+    def test_sanitize_rewrites_windows_path_variants_in_cmake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            config = sdk / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                'set(ROOT "C:\\runner\\producer-sdk")\n'
+                'set(JSON_ROOT "C:\\\\runner\\\\producer-sdk")\n',
+                encoding="utf-8",
+            )
+            res = self.run_tool(
+                "sanitize", "--sdk-dir", str(sdk),
+                "--producer-prefix", "C:/runner/producer-sdk",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            text = config.read_text(encoding="utf-8")
+            self.assertEqual(text.count("${CMAKE_CURRENT_LIST_DIR}/../.."), 2)
+            self.assertNotIn("runner", text)
+
     def test_pack_rejects_output_inside_sdk(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk = Path(tmp) / "sdk"

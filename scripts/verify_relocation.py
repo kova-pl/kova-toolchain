@@ -14,6 +14,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from relocate_and_pack import prefix_variants
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LEAK_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".md", ".txt"}
@@ -68,7 +70,12 @@ def extract(archive: Path, destination: Path) -> None:
 
 def find_leaks(root: Path, prefixes: list[str]) -> list[str]:
     needles = sorted(
-        {needle.replace("\\", "/") for prefix in prefixes for needle in (prefix, str(Path(prefix).resolve()))},
+        {
+            variant
+            for prefix in prefixes
+            for needle in (prefix, str(Path(prefix).resolve()))
+            for variant in prefix_variants(needle)
+        },
         key=len,
         reverse=True,
     )

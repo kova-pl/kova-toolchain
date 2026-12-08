@@ -177,6 +177,27 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
         self.assertIsNotNone(compiler_define)
         self.assertEqual(cmake.count("KOVA_SMOKE_HAS_OPENSSL"), 1)
 
+    def test_verifier_detects_windows_path_variants_without_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "metadata.json").write_text(
+                json.dumps({"producer": r"C:\runner\producer-sdk"}) + "\n",
+                encoding="utf-8",
+            )
+            leaks = verify_relocation.find_leaks(sdk, ["C:/runner/producer-sdk"])
+            self.assertEqual(leaks, ["metadata.json"])
+
+    def test_verifier_detects_drive_letter_case_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "header.h").write_text(
+                '#define PRODUCER "c:/runner/producer-sdk"\n', encoding="utf-8"
+            )
+            leaks = verify_relocation.find_leaks(sdk, ["C:/runner/producer-sdk"])
+            self.assertEqual(leaks, ["header.h"])
+
 
 if __name__ == "__main__":
     unittest.main()
