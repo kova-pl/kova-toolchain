@@ -207,6 +207,20 @@ class RelocateAndPackTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("producer paths remain", res.stderr)
 
+    def test_sanitize_accepts_double_backslash_producer_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "config.h").write_text(
+                '#define PRODUCER "C:\\runner\\producer-sdk"\n', encoding="utf-8"
+            )
+            res = self.run_tool(
+                "sanitize", "--sdk-dir", str(sdk),
+                "--producer-prefix", r"C:\\runner\\producer-sdk",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("producer paths remain", res.stderr)
+
     def test_sanitize_detects_drive_letter_case_variant(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk = Path(tmp) / "sdk"

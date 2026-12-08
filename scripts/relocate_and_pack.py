@@ -58,7 +58,7 @@ def resolve_prefixes(root: Path, prefixes: list[str]) -> list[str]:
         else:
             variants = [str((root / candidate).resolve()), str(root / candidate)]
         for value in variants:
-            normalized = value.replace("\\", "/")
+            normalized = value.replace("\\\\", "\\").replace("\\", "/")
             normalized = normalized.rstrip("/")
             if normalized and normalized not in resolved:
                 resolved.append(normalized)
