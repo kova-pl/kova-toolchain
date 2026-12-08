@@ -159,7 +159,9 @@ class RelocateAndPackTests(unittest.TestCase):
             for line in sums:
                 digest, name = line.split("  ", 1)
                 self.assertEqual(len(digest), 64)
-                self.assertTrue((output / name).exists())
+                archive = output / name
+                self.assertTrue(archive.exists())
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
 
     def test_merge_rejects_missing_target(self):
         with tempfile.TemporaryDirectory() as tmp:

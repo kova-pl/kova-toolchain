@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LEAK_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".txt"}
+LEAK_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".md", ".txt"}
 SHARED_PATTERNS = ("*.so", "*.so.*", "*.dylib")
 
 

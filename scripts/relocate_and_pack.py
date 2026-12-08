@@ -5,19 +5,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import shutil
-import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
 
-TEXT_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".txt", ".py", ".sh", ".ps1"}
+TEXT_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".c", ".cc", ".cpp", ".txt", ".py", ".sh", ".ps1"}
 TEXT_NAMES = {"LICENSE", "NOTICE", "COPYING", "README"}
-REQUIRED_METADATA_KEYS = ("target", "tag", "versions", "required_artifacts", "static_flags", "sysroot", "vcpkg")
 
 
 def fail(message: str) -> None:

@@ -1,4 +1,3 @@
-import json
 import unittest
 from pathlib import Path
 
@@ -50,6 +49,15 @@ class WorkflowContractTests(unittest.TestCase):
             "gh release create",
         ):
             self.assertIn(required, text)
+
+    def test_producer_is_deleted_before_relocation_verification(self):
+        text = (ROOT / ".github" / "workflows" / "build-sdk.yml").read_text(encoding="utf-8")
+        linux_delete = text.index('rm -rf "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}"')
+        linux_verify = text.index("python3 scripts/verify_relocation.py", linux_delete)
+        self.assertLess(linux_delete, linux_verify)
+        windows_delete = text.index("Remove-Item -LiteralPath $producer -Recurse -Force")
+        windows_verify = text.index("python scripts/verify_relocation.py", windows_delete)
+        self.assertLess(windows_delete, windows_verify)
 
     def test_all_workflows_are_valid_yaml(self):
         for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
