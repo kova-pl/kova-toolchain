@@ -29,6 +29,8 @@ class RelocateAndPackTests(unittest.TestCase):
             pc.mkdir(parents=True)
             (cmake / "LLVMConfig.cmake").write_text(
                 f'set(LLVM_INSTALL_PREFIX "{sdk}")\n'
+                f'set(ZLIB_ROOT "{sdk}")\n'
+                f'set(LLVM_CMAKE_DIR "{sdk}/lib/cmake/llvm")\n'
                 f'find_package(LLVM EXACT REQUIRED CONFIG HINTS "{sdk}/lib/cmake/llvm")\n',
                 encoding="utf-8",
             )
@@ -50,6 +52,8 @@ class RelocateAndPackTests(unittest.TestCase):
             cmake_text = (cmake / "LLVMConfig.cmake").read_text(encoding="utf-8")
             pc_text = (pc / "zlib.pc").read_text(encoding="utf-8")
             self.assertIn("${CMAKE_CURRENT_LIST_DIR}/../../..", cmake_text)
+            self.assertIn('set(ZLIB_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")', cmake_text)
+            self.assertIn('set(LLVM_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../..', cmake_text)
             self.assertIn('HINTS "${CMAKE_CURRENT_LIST_DIR}/../../..', cmake_text)
             self.assertIn("${pcfiledir}/../..", pc_text)
             exports = (cmake / "LLVMExports.cmake").read_text(encoding="utf-8")
@@ -166,6 +170,18 @@ class RelocateAndPackTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
+
+    def test_pack_rejects_output_inside_sdk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            res = self.run_tool(
+                "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                "--version-file", str(ROOT / "toolchain.versions.json"),
+                "--tag", "test", "--output-dir", str(sdk / "dist"),
+            )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("output directory must not be inside", res.stderr)
 
     def test_sanitized_cmake_config_resolves_in_spaced_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:

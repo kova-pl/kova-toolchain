@@ -264,10 +264,16 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
     required = required or default_required.get(target)
     if not required:
         fail(f"no required artifact contract for target {target!r}")
+    output = Path(args.output_dir)
+    try:
+        output.resolve().relative_to(root)
+    except ValueError:
+        pass
+    else:
+        fail("output directory must not be inside the SDK directory")
     require_artifacts(root, required)
     metadata = metadata_for(target, args.tag, versions, root, required)
     write_json(root / "sdk-metadata.json", metadata)
-    output = Path(args.output_dir)
     archive = output / f"kova-toolchain-{args.tag}-{target}.tar.zst"
     deterministic_tar(root, archive)
     digest = sha256_file(archive)
