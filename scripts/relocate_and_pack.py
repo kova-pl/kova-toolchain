@@ -91,10 +91,9 @@ def replacement_for(relative: Path) -> str:
     if relative.suffix == ".pc":
         depth = len(relative.parent.parts)
         return "${pcfiledir}" + ("/.." * depth)
-    if relative.name.startswith("LLVMConfig"):
-        return "${LLVM_INSTALL_PREFIX}"
-    if relative.name.startswith("LLDConfig"):
-        return "${LLD_INSTALL_PREFIX}"
+    if relative.suffix == ".cmake":
+        depth = len(relative.parent.parts)
+        return "${CMAKE_CURRENT_LIST_DIR}" + ("/.." * depth)
     return "${_IMPORT_PREFIX}"
 
 
@@ -151,16 +150,18 @@ def sanitize(args: argparse.Namespace) -> None:
 
 
 def metadata_for(target: str, tag: str, versions: dict, sdk_dir: Path, required: list[str]) -> dict:
-    static_flags = {
-        "linux-x86_64": ["-static", "-Wl,-z,stack-size=8388608"],
-        "linux-aarch64": ["-static", "-Wl,-z,stack-size=8388608"],
-        "macos-arm64": ["-mmacosx-version-min=13.0"],
-        "windows-x86_64": ["/MT", "/EHsc"],
-    }[target]
+    if target.startswith("linux-"):
+        static_flags = ["-static", "-Wl,-z,stack-size=8388608"]
+    elif target == "macos-arm64":
+        static_flags = [f"-mmacosx-version-min={versions['macos_deployment_target']}"]
+    elif target == "windows-x86_64":
+        static_flags = ["/MT", "/EHsc"]
+    else:
+        fail(f"unknown target metadata profile: {target}")
     sysroot = "sysroot" if target.startswith("linux-") else None
     vcpkg = "vcpkg-installed" if target == "windows-x86_64" else None
     return {
-        "schema_version": 1,
+        "schema_version": versions["sdk_schema_version"],
         "target": target,
         "tag": tag,
         "versions": versions,
@@ -190,16 +191,6 @@ def deterministic_tar(root: Path, archive: Path) -> None:
     os.close(fd)
     tar_path = Path(tar_name)
     try:
-        def normalize(tar: tarfile.TarFile) -> None:
-            for member in tar.getmembers():
-                member.uid = member.gid = 0
-                member.uname = member.gname = ""
-                member.mtime = 0
-                if member.isdir():
-                    member.mode = 0o755
-                elif member.isfile():
-                    member.mode = 0o755 if member.mode & 0o111 else 0o644
-
         with tarfile.open(tar_path, "w", format=tarfile.PAX_FORMAT) as tar:
             for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
                 relative = path.relative_to(root).as_posix()
@@ -207,7 +198,10 @@ def deterministic_tar(root: Path, archive: Path) -> None:
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
                 info.mtime = 0
-                info.mode = 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644
+                if path.is_symlink():
+                    info.mode = 0o777
+                else:
+                    info.mode = 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644
                 if path.is_file():
                     with path.open("rb") as stream:
                         tar.addfile(info, stream)
@@ -235,7 +229,41 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
     target = args.target
     if target not in versions.get("targets", []):
         fail(f"target {target!r} is not in the version contract")
-    required = required or ["lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake"]
+    default_required = {
+        "linux-x86_64": [
+            "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
+            "lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+            "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+            "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
+            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
+        ],
+        "linux-aarch64": [
+            "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
+            "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+            "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+            "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
+            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
+        ],
+        "macos-arm64": [
+            "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
+            "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+            "lib/liblldMachO.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+            "lib/libc++.a", "lib/libc++abi.a", "lib/libz.a", "lib/libzstd.a",
+        ],
+        "windows-x86_64": [
+            "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
+            "lib/LLVMCore.lib", "lib/LLVMSupport.lib", "lib/lldCommon.lib",
+            "lib/lldCOFF.lib", "lib/lldWasm.lib",
+            "vcpkg-installed/x64-windows-static/lib/zlib.lib",
+            "vcpkg-installed/x64-windows-static/lib/zstd.lib",
+            "vcpkg-installed/x64-windows-static/lib/libxml2.lib",
+        ],
+    }
+    required = required or default_required.get(target)
+    if not required:
+        fail(f"no required artifact contract for target {target!r}")
     require_artifacts(root, required)
     metadata = metadata_for(target, args.tag, versions, root, required)
     write_json(root / "sdk-metadata.json", metadata)

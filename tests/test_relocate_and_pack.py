@@ -1,4 +1,5 @@
 import json
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -21,21 +22,39 @@ class RelocateAndPackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sdk = Path(tmp) / "producer"
             cmake = sdk / "lib" / "cmake" / "llvm"
+            lld_cmake = sdk / "lib" / "cmake" / "lld"
             pc = sdk / "lib" / "pkgconfig"
             cmake.mkdir(parents=True)
+            lld_cmake.mkdir(parents=True)
             pc.mkdir(parents=True)
             (cmake / "LLVMConfig.cmake").write_text(
-                f'set(LLVM_INSTALL_PREFIX "{sdk}")\n', encoding="utf-8"
+                f'set(LLVM_INSTALL_PREFIX "{sdk}")\n'
+                f'find_package(LLVM EXACT REQUIRED CONFIG HINTS "{sdk}/lib/cmake/llvm")\n',
+                encoding="utf-8",
             )
             (pc / "zlib.pc").write_text(f"prefix={sdk}\n", encoding="utf-8")
+            (cmake / "LLVMExports.cmake").write_text(
+                f'set(IMPORTED_LOCATION "{sdk}/lib/libLLVMCore.a")\n'
+                f'set(INTERFACE_INCLUDE_DIRECTORIES "{sdk}/include")\n',
+                encoding="utf-8",
+            )
+            (lld_cmake / "LLDConfig.cmake").write_text(
+                f'set(LLD_INSTALL_PREFIX "{sdk}")\n'
+                f'find_package(LLVM EXACT REQUIRED CONFIG HINTS "{sdk}/lib/cmake/llvm")\n',
+                encoding="utf-8",
+            )
             res = self.run_tool(
                 "sanitize", "--sdk-dir", str(sdk), "--producer-prefix", str(sdk),
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             cmake_text = (cmake / "LLVMConfig.cmake").read_text(encoding="utf-8")
             pc_text = (pc / "zlib.pc").read_text(encoding="utf-8")
-            self.assertIn("${LLVM_INSTALL_PREFIX}", cmake_text)
+            self.assertIn("${CMAKE_CURRENT_LIST_DIR}/../../..", cmake_text)
+            self.assertIn('HINTS "${CMAKE_CURRENT_LIST_DIR}/../../..', cmake_text)
             self.assertIn("${pcfiledir}/../..", pc_text)
+            exports = (cmake / "LLVMExports.cmake").read_text(encoding="utf-8")
+            self.assertIn('"${CMAKE_CURRENT_LIST_DIR}/../../../lib/libLLVMCore.a"', exports)
+            self.assertIn('"${CMAKE_CURRENT_LIST_DIR}/../../../include"', exports)
 
             (cmake / "leak.h").write_text(f"#define ROOT {sdk}\n", encoding="utf-8")
             leak = self.run_tool(
@@ -52,7 +71,35 @@ class RelocateAndPackTests(unittest.TestCase):
             merge_output = Path(tmp) / "merged"
             for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
                 sdk = source / target
-                for rel in ("lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake"):
+                required_by_target = {
+                    "linux-x86_64": [
+                        "lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+                        "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+                        "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
+                        "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+                        "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
+                    ],
+                    "linux-aarch64": [
+                        "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+                        "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+                        "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
+                        "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+                        "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
+                    ],
+                    "macos-arm64": [
+                        "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
+                        "lib/liblldMachO.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
+                        "lib/libc++.a", "lib/libc++abi.a", "lib/libz.a", "lib/libzstd.a",
+                    ],
+                    "windows-x86_64": [
+                        "lib/LLVMCore.lib", "lib/LLVMSupport.lib", "lib/lldCommon.lib",
+                        "lib/lldCOFF.lib", "lib/lldWasm.lib",
+                        "vcpkg-installed/x64-windows-static/lib/zlib.lib",
+                        "vcpkg-installed/x64-windows-static/lib/zstd.lib",
+                        "vcpkg-installed/x64-windows-static/lib/libxml2.lib",
+                    ],
+                }
+                for rel in ["lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake", *required_by_target[target]]:
                     (sdk / rel).parent.mkdir(parents=True, exist_ok=True)
                     (sdk / rel).write_text("set(LLVM_VERSION 23.1.6)\n", encoding="utf-8")
                 (sdk / "sysroot").mkdir(exist_ok=True)
@@ -66,9 +113,35 @@ class RelocateAndPackTests(unittest.TestCase):
                 manifest = json.loads((output / f"{target}.manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(manifest["target"], target)
                 self.assertEqual(manifest["metadata"]["tag"], "llvm-23.1.6-sdk-v1")
+                self.assertEqual(
+                    manifest["metadata"]["sysroot_relative_path"],
+                    "sysroot" if target.startswith("linux-") else None,
+                )
+                self.assertEqual(
+                    manifest["metadata"]["vcpkg_relative_path"],
+                    "vcpkg-installed" if target == "windows-x86_64" else None,
+                )
+                self.assertEqual(manifest["metadata"]["schema_version"], 1)
                 archive = output / manifest["archive"]
                 self.assertTrue(archive.exists())
                 self.assertEqual(manifest["bytes"], archive.stat().st_size)
+                self.assertEqual(
+                    hashlib.sha256(archive.read_bytes()).hexdigest(), manifest["sha256"]
+                )
+
+            repeated = Path(tmp) / "repeated"
+            for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
+                sdk = source / target
+                res = self.run_tool(
+                    "pack", "--target", target, "--sdk-dir", str(sdk),
+                    "--version-file", str(versions), "--tag", "llvm-23.1.6-sdk-v1",
+                    "--output-dir", str(repeated),
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+            for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
+                first = json.loads((output / f"{target}.manifest.json").read_text(encoding="utf-8"))
+                second = json.loads((repeated / f"{target}.manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(first["sha256"], second["sha256"])
 
             merge = self.run_tool(
                 "merge-manifests", "--input-dir", str(output),
@@ -93,6 +166,43 @@ class RelocateAndPackTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
+
+    def test_sanitized_cmake_config_resolves_in_spaced_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "consumer prefix with spaces"
+            sdk = root / "sdk"
+            config_dir = sdk / "lib" / "cmake" / "llvm"
+            config_dir.mkdir(parents=True)
+            (config_dir / "LLVMConfig.cmake").write_text(
+                f'set(LLVM_INSTALL_PREFIX "{sdk}")\n'
+                "set(LLVM_PACKAGE_VERSION 23.1.6)\n",
+                encoding="utf-8",
+            )
+            result = self.run_tool(
+                "sanitize", "--sdk-dir", str(sdk), "--producer-prefix", str(sdk),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            project = root / "project"
+            project.mkdir()
+            (project / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.20)\n"
+                "project(relocation_probe NONE)\n"
+                'set(CMAKE_PREFIX_PATH "${KOVA_SDK_DIR}")\n'
+                "find_package(LLVM REQUIRED CONFIG)\n"
+                'if(NOT LLVM_INSTALL_PREFIX MATCHES "${KOVA_SDK_DIR}")\n'
+                '  message(FATAL_ERROR "unexpected prefix: ${LLVM_INSTALL_PREFIX}")\n'
+                "endif()\n",
+                encoding="utf-8",
+            )
+            configure = subprocess.run(
+                [
+                    "cmake", "-S", str(project), "-B", str(root / "build"),
+                    f"-DKOVA_SDK_DIR={sdk}",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
 
 
 if __name__ == "__main__":

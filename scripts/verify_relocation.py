@@ -129,6 +129,13 @@ def build_smoke(sdk: Path, target: str, work: Path) -> Path:
         command.append(f"-DCMAKE_C_COMPILER={cc}")
     if cxx:
         command.append(f"-DCMAKE_CXX_COMPILER={cxx}")
+    if target.startswith("linux-"):
+        triple = "x86_64-unknown-linux-musl" if target == "linux-x86_64" else "aarch64-unknown-linux-musl"
+        command.extend([
+            f"-DCMAKE_C_COMPILER_TARGET={triple}",
+            f"-DCMAKE_CXX_COMPILER_TARGET={triple}",
+            f"-DCMAKE_SYSROOT={sdk / 'sysroot'}",
+        ])
     run_checked(command, ROOT)
     run_checked(["cmake", "--build", str(build), "--config", "Release"], ROOT)
     exe_name = "kova_relocation_smoke.exe" if target == "windows-x86_64" else "kova_relocation_smoke"
@@ -138,7 +145,7 @@ def build_smoke(sdk: Path, target: str, work: Path) -> Path:
     return candidates[0]
 
 
-def audit_linux_binary(exe: Path, sdk: Path) -> None:
+def audit_linux_binary(exe: Path, target: str) -> None:
     readelf = shutil.which("readelf") or "readelf"
     headers = run_checked([readelf, "-W", "-l", str(exe)], ROOT).stdout
     if "INTERP" in headers:
@@ -146,6 +153,14 @@ def audit_linux_binary(exe: Path, sdk: Path) -> None:
     dynamic = run_checked([readelf, "-W", "-d", str(exe)], ROOT).stdout
     if re.search(r"\(NEEDED\)", dynamic):
         fail("Linux smoke executable has NEEDED dynamic dependencies")
+    elf = run_checked([readelf, "-W", "-h", str(exe)], ROOT).stdout
+    machine_match = re.search(r"Machine:\s+(.*)", elf)
+    if not machine_match:
+        fail("could not read ELF machine from smoke executable")
+    machine = machine_match.group(1).strip()
+    expected = "Advanced Micro Devices X86-64" if target == "linux-x86_64" else "AArch64"
+    if expected not in machine:
+        fail(f"Linux smoke executable machine {machine!r} does not match {target!r}")
 
 
 def audit_macos_binary(exe: Path) -> None:
@@ -197,7 +212,7 @@ def verify(args: argparse.Namespace) -> None:
         exe = build_smoke(sdk, args.target, work)
         run_checked([str(exe)], work)
         if args.target.startswith("linux-"):
-            audit_linux_binary(exe, sdk)
+            audit_linux_binary(exe, args.target)
         elif args.target == "macos-arm64":
             audit_macos_binary(exe)
         else:

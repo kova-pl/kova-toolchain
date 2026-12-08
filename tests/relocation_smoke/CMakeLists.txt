@@ -12,6 +12,8 @@ if(NOT DEFINED CMAKE_CXX_STANDARD)
 endif()
 
 set(CMAKE_PREFIX_PATH "${KOVA_SDK_DIR}" ${CMAKE_PREFIX_PATH})
+set(ZLIB_ROOT "${KOVA_SDK_DIR}" CACHE PATH "Static zlib in the relocatable SDK")
+set(zstd_DIR "${KOVA_SDK_DIR}/lib/cmake/zstd" CACHE PATH "Static zstd in the relocatable SDK")
 if(KOVA_TARGET STREQUAL "windows-x86_64")
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
@@ -21,22 +23,29 @@ find_package(LLD REQUIRED CONFIG)
 message(STATUS "Relocation smoke LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
 message(STATUS "Relocation smoke LLD at ${LLD_DIR}")
 
-set(KOVA_LINK_LIBS LLVMCore LLVMSupport lldCommon)
+set(KOVA_LINK_LIBS LLVMCore LLVMSupport)
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
-  list(APPEND KOVA_LINK_LIBS lldELF)
+  set(KOVA_NATIVE_LLD lldELF)
+  set(KOVA_NATIVE_LLD_ARCHIVE liblldELF.a)
 elseif(KOVA_TARGET STREQUAL "macos-arm64")
-  list(APPEND KOVA_LINK_LIBS lldMachO)
+  set(KOVA_NATIVE_LLD lldMachO)
+  set(KOVA_NATIVE_LLD_ARCHIVE liblldMachO.a)
 elseif(KOVA_TARGET STREQUAL "windows-x86_64")
-  list(APPEND KOVA_LINK_LIBS lldCOFF)
+  set(KOVA_NATIVE_LLD lldCOFF)
+  set(KOVA_NATIVE_LLD_ARCHIVE lldCOFF.lib)
 endif()
-list(APPEND KOVA_LINK_LIBS lldWasm)
 
-find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib zlibstatic.lib zlibstaticd.lib
+find_library(KOVA_ZLIB_STATIC NAMES libz.a zlib.lib
   PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
   NO_DEFAULT_PATH)
-find_library(KOVA_ZSTD_STATIC NAMES libzstd.a zstd.lib zstd_static.lib
-  PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
-  NO_DEFAULT_PATH)
+if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
+  find_library(KOVA_ZSTD_STATIC NAMES libzstd.a zstd_static.lib
+    PATHS "${KOVA_SDK_DIR}/lib" NO_DEFAULT_PATH)
+else()
+  find_library(KOVA_ZSTD_STATIC NAMES libzstd.a zstd.lib zstd_static.lib
+    PATHS "${KOVA_SDK_DIR}/lib" "${KOVA_SDK_DIR}/vcpkg-installed/x64-windows-static/lib"
+    NO_DEFAULT_PATH)
+endif()
 if(NOT KOVA_ZLIB_STATIC OR NOT KOVA_ZSTD_STATIC)
   message(FATAL_ERROR "static zlib/zstd not found under ${KOVA_SDK_DIR}")
 endif()
@@ -46,6 +55,12 @@ foreach(required_target IN ITEMS LLVMCore LLVMSupport lldCommon lldWasm)
     message(FATAL_ERROR "required static target ${required_target} was not exported by this SDK")
   endif()
 endforeach()
+foreach(required_target IN ITEMS ${KOVA_NATIVE_LLD})
+  if(NOT TARGET ${required_target})
+    message(FATAL_ERROR "required static target ${required_target} was not exported by this SDK")
+  endif()
+endforeach()
+list(APPEND KOVA_LINK_LIBS lldCommon ${KOVA_NATIVE_LLD} lldWasm)
 
 add_executable(kova_relocation_smoke main.cpp)
 target_include_directories(kova_relocation_smoke PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
@@ -56,10 +71,18 @@ target_link_libraries(kova_relocation_smoke PRIVATE
 
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
   set(KOVA_MUSL_SYSROOT "${KOVA_SDK_DIR}/sysroot")
+  if(KOVA_TARGET STREQUAL "linux-x86_64")
+    set(KOVA_MUSL_TARGET "x86_64-unknown-linux-musl")
+  else()
+    set(KOVA_MUSL_TARGET "aarch64-unknown-linux-musl")
+  endif()
+  target_compile_options(kova_relocation_smoke PRIVATE
+    "--target=${KOVA_MUSL_TARGET}" "--sysroot=${KOVA_MUSL_SYSROOT}")
   target_compile_options(kova_relocation_smoke PRIVATE
     "-isystem${KOVA_SDK_DIR}/include/c++/v1" -D_LIBCPP_HAS_MUSL_LIBC=1)
   target_link_options(kova_relocation_smoke PRIVATE
-    "-nostdlib++" "-static" "-Wl,-z,stack-size=8388608"
+    "--target=${KOVA_MUSL_TARGET}" "--sysroot=${KOVA_MUSL_SYSROOT}"
+    "-nostdlib++" "-static" "-no-pie" "-Wl,-z,stack-size=8388608"
     "-L${KOVA_MUSL_SYSROOT}/lib" "-L${KOVA_SDK_DIR}/lib")
   target_link_libraries(kova_relocation_smoke PRIVATE
     "${KOVA_SDK_DIR}/lib/libc++.a" "${KOVA_SDK_DIR}/lib/libc++abi.a"

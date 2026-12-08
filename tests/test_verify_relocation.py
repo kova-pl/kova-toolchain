@@ -58,6 +58,33 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("producer prefix leaked", res.stderr)
 
+    def test_reports_shared_library_before_static_layout_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            producer = Path(tmp) / "producer-sdk"
+            sdk = Path(tmp) / "sdk"
+            sdk.mkdir()
+            (sdk / "sdk-metadata.json").write_text('{"target":"linux-x86_64"}\n', encoding="utf-8")
+            (sdk / "lib").mkdir()
+            (sdk / "lib" / "libLLVM.so").write_bytes(b"shared")
+            output = Path(tmp) / "dist"
+            pack = subprocess.run(
+                [
+                    sys.executable, "-B", str(PACK), "pack", "--target", "linux-x86_64",
+                    "--sdk-dir", str(sdk), "--version-file", str(ROOT / "toolchain.versions.json"),
+                    "--tag", "test", "--output-dir", str(output),
+                    "--required-artifact", "sdk-metadata.json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(pack.returncode, 0, pack.stderr)
+            archive = next(output.glob("*.tar.zst"))
+            res = self.run_tool(
+                "--archive", str(archive), "--target", "linux-x86_64",
+                "--producer-prefix", str(producer), "--work-dir", str(Path(tmp) / "consumer"),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("forbidden shared libraries", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
