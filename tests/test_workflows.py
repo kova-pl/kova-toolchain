@@ -42,6 +42,8 @@ class WorkflowContractTests(unittest.TestCase):
             "macos-15",
             "windows-2022",
             "producer-sdk-",
+            "CC=clang-23",
+            "CXX=clang++-23",
             "rm -rf",
             "verify_relocation.py",
             "merge-manifests",

@@ -124,19 +124,25 @@ def run_checked(command: list[str], cwd: Path, env: dict | None = None) -> subpr
     return result
 
 
-def cmake_compiler(target: str, environ: dict[str, str] | None = None) -> tuple[str | None, str | None]:
+def cmake_compiler(
+    target: str | None = None, environ: dict[str, str] | None = None
+) -> tuple[str | None, str | None]:
     if sys.platform == "win32":
         return None, None
     environ = os.environ if environ is None else environ
-    cc_names = ("clang-23", "clang")
-    cxx_names = ("clang++-23", "clang++")
-    if target.startswith("linux-"):
-        pass
+    linux = target.startswith("linux-") if target else sys.platform.startswith("linux")
+    if linux:
+        cc_names = ("clang-23", "clang")
+        cxx_names = ("clang++-23", "clang++")
     else:
         cc_names = ("clang",)
         cxx_names = ("clang++",)
-    cc = environ.get("CC") or next((shutil.which(name) for name in cc_names if shutil.which(name)), None)
-    cxx = environ.get("CXX") or next((shutil.which(name) for name in cxx_names if shutil.which(name)), None)
+    cc = environ.get("CC")
+    if not cc:
+        cc = next((shutil.which(name) for name in cc_names if shutil.which(name)), None)
+    cxx = environ.get("CXX")
+    if not cxx:
+        cxx = next((shutil.which(name) for name in cxx_names if shutil.which(name)), None)
     return cc, cxx
 
 

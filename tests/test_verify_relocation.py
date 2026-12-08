@@ -49,6 +49,22 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 verify_relocation.cmake_compiler("linux-x86_64", {}),
                 ("/usr/bin/clang", "/usr/bin/clang++"),
             )
+        with mock.patch.object(verify_relocation.sys, "platform", "linux"), \
+                mock.patch.object(verify_relocation.shutil, "which", return_value="/usr/bin/clang"):
+            self.assertEqual(
+                verify_relocation.cmake_compiler(environ={}),
+                ("/usr/bin/clang", "/usr/bin/clang"),
+            )
+        with mock.patch.object(verify_relocation.shutil, "which", side_effect=lambda name: {
+            "clang-23": "/usr/bin/clang-23",
+            "clang++-23": "/usr/bin/clang++-23",
+        }.get(name)):
+            self.assertEqual(
+                verify_relocation.cmake_compiler(
+                    "linux-x86_64", {"CC": "/custom/clang", "CXX": "/custom/clang++"}
+                ),
+                ("/custom/clang", "/custom/clang++"),
+            )
 
     def test_refuses_when_producer_prefix_still_exists(self):
         with tempfile.TemporaryDirectory() as tmp:

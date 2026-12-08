@@ -55,8 +55,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd \
             clang-23 lld-23 llvm-23 libclang-rt-23-dev
-          printf 'CC=%s\nCXX=%s\n' \
-            "$(command -v clang-23)" "$(command -v clang++-23)" >> "$GITHUB_ENV"
+          printf 'CC=clang-23\nCXX=clang++-23\n' >> "$GITHUB_ENV"
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
       - name: Install macOS build tools
         if: matrix.os == 'macos'
