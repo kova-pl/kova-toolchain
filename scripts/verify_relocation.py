@@ -39,19 +39,26 @@ def extract(archive: Path, destination: Path) -> None:
     zstd = shutil.which("zstd")
     tar = shutil.which("tar")
     if zstd and tar:
-        with tempfile.NamedTemporaryFile(suffix=".tar") as temp:
-            result = subprocess.run(
-                [zstd, "-q", "-d", "-c", str(archive)], stdout=temp, stderr=subprocess.PIPE, check=False
-            )
+        fd, temp_name = tempfile.mkstemp(suffix=".tar")
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            with temp_path.open("wb") as output:
+                result = subprocess.run(
+                    [zstd, "-q", "-d", "-c", str(archive)],
+                    stdout=output, stderr=subprocess.PIPE, check=False,
+                )
             if result.returncode != 0:
                 fail(f"zstd extraction failed: {result.stderr.decode('utf-8', 'replace')}")
             result = subprocess.run(
-                [tar, "-xf", temp.name, "-C", str(destination)],
+                [tar, "-xf", str(temp_path), "-C", str(destination)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             )
             if result.returncode != 0:
                 fail(f"tar extraction failed: {result.stderr.decode('utf-8', 'replace')}")
-            return
+        finally:
+            temp_path.unlink(missing_ok=True)
+        return
     try:
         with tarfile.open(archive, "r:*") as stream:
             stream.extractall(destination, filter="data")

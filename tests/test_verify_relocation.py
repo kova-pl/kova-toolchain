@@ -1,10 +1,14 @@
+import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+import tarfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +117,40 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("forbidden shared libraries", res.stderr)
+
+    def test_extract_closes_and_removes_temporary_tar(self):
+        if not (shutil.which("zstd") and shutil.which("tar")):
+            self.skipTest("zstd and tar are required for the fast extraction path")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.mkdir()
+            (source / "sdk-metadata.json").write_text(
+                json.dumps({"target": "linux-x86_64"}) + "\n", encoding="utf-8"
+            )
+            tar_path = Path(tmp) / "payload.tar"
+            with tarfile.open(tar_path, "w") as stream:
+                stream.add(source / "sdk-metadata.json", arcname="sdk-metadata.json")
+            archive = Path(tmp) / "payload.tar.zst"
+            subprocess.run(["zstd", "-q", str(tar_path), "-o", str(archive)], check=True)
+            seen = []
+            output_handles = []
+
+            def run(command, **kwargs):
+                if "-d" in command:
+                    output_handles.append(kwargs["stdout"])
+                else:
+                    path = Path(command[2])
+                    seen.append(path)
+                    self.assertTrue(path.exists())
+                    self.assertTrue(output_handles)
+                    self.assertTrue(output_handles[0].closed)
+                return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+            with mock.patch.object(verify_relocation.subprocess, "run", side_effect=run), \
+                    mock.patch.object(verify_relocation.shutil, "which", return_value="/usr/bin/tool"):
+                verify_relocation.extract(archive, Path(tmp) / "destination")
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(seen[0].exists())
 
     def test_smoke_openssl_dependency_is_linux_only(self):
         main = (ROOT / "tests" / "relocation_smoke" / "main.cpp").read_text(encoding="utf-8")
