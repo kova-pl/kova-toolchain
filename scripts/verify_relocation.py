@@ -14,12 +14,11 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from relocate_and_pack import prefix_variants
+from relocate_and_pack import is_crypto_dll, prefix_variants, require_aws_lc, require_static_layout
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LEAK_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".md", ".txt"}
-SHARED_PATTERNS = ("*.so", "*.so.*", "*.dylib")
 
 
 def fail(message: str) -> None:
@@ -94,27 +93,14 @@ def find_leaks(root: Path, prefixes: list[str]) -> list[str]:
     return leaks
 
 
-def find_shared_libs(sdk: Path) -> list[str]:
-    found: list[str] = []
-    for pattern in SHARED_PATTERNS:
-        found.extend(str(path.relative_to(sdk)) for path in sdk.rglob(pattern))
-    return sorted(found)
-
-
 def assert_linux_static_layout(sdk: Path) -> None:
     required = (
         "sysroot/lib/crt1.o",
         "sysroot/lib/libc.a",
-        "lib/libssl.a",
-        "lib/libcrypto.a",
-        "include/openssl/configuration.h",
     )
     missing = [item for item in required if not (sdk / item).is_file()]
     if missing:
         fail("Linux SDK is missing required static artifacts:\n" + "\n".join(missing))
-    config = (sdk / "include/openssl/configuration.h").read_text(encoding="utf-8")
-    if not re.search(r"^[ \t]*#[ \t]*define[ \t]+OPENSSL_THREADS(?:[ \t]|$)", config, re.MULTILINE):
-        fail("Linux OpenSSL headers do not define OPENSSL_THREADS")
 
 
 def run_checked(command: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -244,6 +230,9 @@ def audit_windows_binary(exe: Path) -> None:
     output = run_checked([dumpbin, "/DEPENDENTS", str(exe)], ROOT).stdout
     if "VCRUNTIME" in output or "MSVCP" in output or "ucrtbase" in output.lower():
         fail("Windows smoke executable depends on a dynamic MSVC runtime")
+    dependencies = [line.strip() for line in output.splitlines()]
+    if any(is_crypto_dll(name) for name in dependencies):
+        fail("Windows smoke executable depends on a crypto DLL")
 
 
 def verify(args: argparse.Namespace) -> None:
@@ -264,15 +253,13 @@ def verify(args: argparse.Namespace) -> None:
         metadata = read_metadata(sdk)
         if metadata.get("target") != args.target:
             fail(f"metadata target {metadata.get('target')!r} != {args.target!r}")
-        if args.target != "windows-x86_64":
-            shared = find_shared_libs(sdk)
-            if shared:
-                fail("POSIX SDK contains forbidden shared libraries:\n" + "\n".join(shared[:20]))
+        require_static_layout(sdk, args.target)
         leaks = find_leaks(sdk, [args.producer_prefix, str(producer)])
         if leaks:
             fail("producer prefix leaked into consumer SDK:\n" + "\n".join(leaks[:20]))
         if args.target.startswith("linux-"):
             assert_linux_static_layout(sdk)
+        require_aws_lc(sdk, args.target, metadata.get("versions", {}))
         exe = build_smoke(sdk, args.target, work)
         run_checked([str(exe)], work)
         if args.target.startswith("linux-"):

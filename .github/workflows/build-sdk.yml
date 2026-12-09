@@ -1,10 +1,19 @@
 name: build-sdk
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/build-sdk.yml'
+      - 'toolchain.versions.json'
+      - 'scripts/build_posix_sdk.sh'
+      - 'scripts/build_windows_sdk.ps1'
+      - 'scripts/relocate_and_pack.py'
+      - 'scripts/verify_relocation.py'
+      - 'tests/relocation_smoke/**'
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example llvm-23.1.6-sdk-v1
+        description: Release tag, for example llvm-23.1.6-sdk-v2
         required: true
         type: string
       publish:
@@ -19,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.sha) || inputs.tag || github.ref_name }}
   SDK_VERSION_FILE: toolchain.versions.json
 
 jobs:
@@ -29,6 +38,9 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            exit 0
+          fi
           if ! [[ "$RELEASE_TAG" =~ ^llvm-[0-9]+(\.[0-9]+)*-sdk-v[0-9]+$ ]]; then
             printf 'error: invalid SDK release tag %s; expected llvm-<version>-sdk-v<revision>\n' "$RELEASE_TAG" >&2
             exit 1
@@ -141,17 +153,10 @@ jobs:
         shell: pwsh
         run: |
           $producer = "$env:RUNNER_TEMP/producer-sdk-windows-x86_64"
-          python scripts/relocate_and_pack.py sanitize --sdk-dir $producer --producer-prefix $producer --extra-prefix $env:RUNNER_TEMP 2>&1 |
-            Tee-Object -FilePath "$env:RUNNER_TEMP/pack.log"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/relocate_and_pack.py sanitize --sdk-dir $producer --producer-prefix $producer --extra-prefix $env:RUNNER_TEMP *> "$env:RUNNER_TEMP/pack.log"
           python scripts/relocate_and_pack.py pack --target windows-x86_64 --sdk-dir $producer `
-            --version-file toolchain.versions.json --tag "$env:RELEASE_TAG" --output-dir "$env:RUNNER_TEMP/dist" `
-            --required-artifact lib/cmake/llvm/LLVMConfig.cmake `
-            --required-artifact lib/cmake/lld/LLDConfig.cmake `
-            --required-artifact lib/LLVMCore.lib `
-            --required-artifact lib/lldCOFF.lib `
-            --required-artifact lib/lldCommon.lib `
-            --required-artifact lib/lldWasm.lib 2>&1 |
-            Tee-Object -FilePath "$env:RUNNER_TEMP/pack.log" -Append
+            --version-file toolchain.versions.json --tag "$env:RELEASE_TAG" --output-dir "$env:RUNNER_TEMP/dist" *>> "$env:RUNNER_TEMP/pack.log"
       - name: Delete producer and prove relocation
         shell: pwsh
         run: |
@@ -159,8 +164,7 @@ jobs:
           Remove-Item -LiteralPath $producer -Recurse -Force
           python scripts/verify_relocation.py `
             --archive "$env:RUNNER_TEMP/dist/kova-toolchain-$env:RELEASE_TAG-windows-x86_64.tar.zst" `
-            --target windows-x86_64 --producer-prefix $producer --work-dir "$env:RUNNER_TEMP/consumer" 2>&1 |
-            Tee-Object -FilePath "$env:RUNNER_TEMP/verify.log"
+            --target windows-x86_64 --producer-prefix $producer --work-dir "$env:RUNNER_TEMP/consumer" *> "$env:RUNNER_TEMP/verify.log"
       - name: Show failure log
         if: failure()
         shell: pwsh
@@ -176,7 +180,7 @@ jobs:
 
   publish:
     needs: [build-posix, build-windows]
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -98,7 +98,9 @@ class HostToolsTests(unittest.TestCase):
             }
             for target in TARGETS
         }
-        self.versions.write_text(json.dumps({"host_tools": pins}), encoding="utf-8")
+        versions = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
+        versions["host_tools"] = pins
+        self.versions.write_text(json.dumps(versions), encoding="utf-8")
         return asset, digest
 
     def run_tool(self, *args):

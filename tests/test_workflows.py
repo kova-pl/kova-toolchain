@@ -28,6 +28,7 @@ class WorkflowContractTests(unittest.TestCase):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 -B -m unittest discover -s tests -v", text)
         self.assertIn("--print-plan", text)
+        self.assertIn("./scripts/build_windows_sdk.ps1 -PrintPlan", text)
         self.assertIn("bash -n scripts/build_posix_sdk.sh", text)
         self.assertIn("yaml.safe_load", text)
 
@@ -35,6 +36,11 @@ class WorkflowContractTests(unittest.TestCase):
         data = self.load("build-sdk.yml")
         jobs = data["jobs"]
         self.assertIn("workflow_dispatch", data[True])
+        self.assertIn("llvm-23.1.6-sdk-v2", data[True]["workflow_dispatch"]["inputs"]["tag"]["description"])
+        self.assertIn("tests/relocation_smoke/**", data[True]["pull_request"]["paths"])
+        self.assertIn("toolchain.versions.json", data[True]["pull_request"]["paths"])
+        self.assertIn("github.event.pull_request.number", data["env"]["RELEASE_TAG"])
+        self.assertIn('[[ "$GITHUB_EVENT_NAME" == pull_request ]]', jobs["validate"]["steps"][0]["run"])
         self.assertEqual(data[True]["push"]["tags"], ["llvm-*-sdk-*", "!llvm-*-host-tools-*"])
         self.assertEqual(jobs["build-posix"]["needs"], "validate")
         self.assertEqual(jobs["build-windows"]["needs"], "validate")
@@ -45,7 +51,10 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(jobs["build-windows"]["runs-on"], "windows-2022")
         self.assertEqual(set(jobs["publish"]["needs"]), {"build-posix", "build-windows"})
-        self.assertIn("inputs.publish", str(jobs["publish"]["if"]))
+        self.assertEqual(
+            jobs["publish"]["if"],
+            "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)",
+        )
 
     def test_release_tags_route_to_the_corresponding_workflow(self):
         host = self.load("build-host-tools.yml")[True]["push"]["tags"]
@@ -53,7 +62,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(host, ["llvm-*-host-tools-*", "!llvm-*-sdk-*"])
         for tag, expected in (
             ("llvm-23.1.6-host-tools-v1", {"host-tools"}),
-            ("llvm-23.1.6-sdk-v1", {"sdk"}),
+            ("llvm-23.1.6-sdk-v2", {"sdk"}),
             ("llvm-23.1.6-host-tools-sdk-v1", set()),
             ("llvm-23.1.6-sdk-host-tools-v1", set()),
             ("llvm-23.1.6", set()),
@@ -85,7 +94,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(self.load("build-host-tools.yml")["jobs"]["build"]["needs"], "validate")
 
         for tag, sdk_valid, host_valid in (
-            ("llvm-23.1.6-sdk-v1", True, False),
+            ("llvm-23.1.6-sdk-v2", True, False),
             ("llvm-23.1.6-host-tools-v1", False, True),
             ("llvm-23.1.6-host-tools-sdk-v1", False, False),
             ("llvm-23.1.6-sdk-host-tools-v1", False, False),
@@ -147,6 +156,7 @@ class WorkflowContractTests(unittest.TestCase):
             "producer-sdk-",
             "CC=clang-23",
             "CXX=clang++-23",
+            "choco install nasm",
             "rm -rf",
             "verify_relocation.py",
             "merge-manifests",

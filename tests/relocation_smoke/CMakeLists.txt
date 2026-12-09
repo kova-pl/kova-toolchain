@@ -110,14 +110,21 @@ endforeach()
 list(APPEND KOVA_LINK_LIBS lldCommon ${KOVA_NATIVE_LLD} lldWasm)
 
 add_executable(kova_relocation_smoke main.cpp)
+target_include_directories(kova_relocation_smoke BEFORE PRIVATE "${KOVA_SDK_DIR}/include")
 target_include_directories(kova_relocation_smoke PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 target_compile_definitions(kova_relocation_smoke PRIVATE ${LLVM_DEFINITIONS})
 target_compile_features(kova_relocation_smoke PRIVATE cxx_std_17)
 target_link_libraries(kova_relocation_smoke PRIVATE
   ${KOVA_LINK_LIBS} ${KOVA_ZLIB_STATIC} ${KOVA_ZSTD_STATIC})
+if(KOVA_TARGET STREQUAL "windows-x86_64")
+  target_link_libraries(kova_relocation_smoke PRIVATE
+    "${KOVA_SDK_DIR}/lib/ssl.lib" "${KOVA_SDK_DIR}/lib/crypto.lib" ws2_32)
+else()
+  target_link_libraries(kova_relocation_smoke PRIVATE
+    "${KOVA_SDK_DIR}/lib/libssl.a" "${KOVA_SDK_DIR}/lib/libcrypto.a")
+endif()
 
 if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
-  target_compile_definitions(kova_relocation_smoke PRIVATE KOVA_SMOKE_HAS_OPENSSL=1)
   set(KOVA_MUSL_SYSROOT "${KOVA_SDK_DIR}/sysroot")
   if(KOVA_TARGET STREQUAL "linux-x86_64")
     set(KOVA_MUSL_TARGET "x86_64-unknown-linux-musl")
@@ -136,7 +143,6 @@ if(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64")
     "-nostdlib++" "-static" "-no-pie" "-Wl,-z,stack-size=8388608"
     "-L${KOVA_MUSL_SYSROOT}/lib" "-L${KOVA_SDK_DIR}/lib")
   target_link_libraries(kova_relocation_smoke PRIVATE
-    "${KOVA_SDK_DIR}/lib/libssl.a" "${KOVA_SDK_DIR}/lib/libcrypto.a"
     "${KOVA_SDK_DIR}/lib/libc++.a" "${KOVA_SDK_DIR}/lib/libc++abi.a"
     "${KOVA_SDK_DIR}/lib/libunwind.a" "${KOVA_ZLIB_STATIC}")
 elseif(KOVA_TARGET STREQUAL "macos-arm64")

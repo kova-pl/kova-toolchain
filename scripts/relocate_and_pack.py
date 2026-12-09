@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -238,6 +239,48 @@ def require_artifacts(root: Path, required: list[str]) -> None:
         fail("SDK is missing required artifacts:\n" + "\n".join(missing))
 
 
+def aws_lc_artifacts(target: str) -> list[str]:
+    archives = ["lib/ssl.lib", "lib/crypto.lib"] if target == "windows-x86_64" else [
+        "lib/libssl.a", "lib/libcrypto.a",
+    ]
+    return archives + [
+        "include/openssl/base.h", "include/openssl/service_indicator.h",
+        "include/openssl/sha.h", "include/openssl/ssl.h", "share/licenses/AWS-LC.txt",
+    ]
+
+
+def is_crypto_dll(name: str) -> bool:
+    return re.fullmatch(r"(?:lib)?(?:crypto|ssl).*\.dll", name, re.IGNORECASE) is not None
+
+
+def require_static_layout(root: Path, target: str) -> None:
+    if target == "windows-x86_64":
+        shared = sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if is_crypto_dll(path.name))
+    else:
+        shared = sorted(
+            path.relative_to(root).as_posix()
+            for pattern in ("*.so", "*.so.*", "*.dylib")
+            for path in root.rglob(pattern)
+        )
+    if shared:
+        fail("SDK contains forbidden shared libraries:\n" + "\n".join(shared[:20]))
+
+
+def require_aws_lc(root: Path, target: str, versions: dict) -> None:
+    artifacts = aws_lc_artifacts(target)
+    require_artifacts(root, artifacts)
+    version = versions.get("aws_lc_version")
+    definitions = (root / "include/openssl/base.h").read_text(encoding="utf-8").splitlines()
+    if not version or "#define OPENSSL_IS_AWSLC" not in definitions or (
+        f'#define AWSLC_VERSION_NUMBER_STRING "{version}"' not in definitions
+    ):
+        fail(f"SDK headers do not match the pinned AWS-LC version {version!r}")
+    for path in artifacts[:2]:
+        with (root / path).open("rb") as archive:
+            if archive.read(8) != b"!<arch>\n":
+                fail(f"AWS-LC library is not a static archive: {path}")
+
+
 def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False) -> None:
     import subprocess
 
@@ -291,7 +334,7 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
             "lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
             "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
             "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "lib/libz.a", "lib/libzstd.a",
             "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
         ],
         "linux-aarch64": [
@@ -299,7 +342,7 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
             "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
             "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
             "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "lib/libz.a", "lib/libzstd.a",
             "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
         ],
         "macos-arm64": [
@@ -327,7 +370,10 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
         pass
     else:
         fail("output directory must not be inside the SDK directory")
+    require_static_layout(root, target)
     require_artifacts(root, required)
+    require_aws_lc(root, target, versions)
+    required = sorted(set(required + aws_lc_artifacts(target)))
     metadata = metadata_for(target, args.tag, versions, root, required)
     write_json(root / "sdk-metadata.json", metadata)
     archive = output / f"kova-toolchain-{args.tag}-{target}.tar.zst"
@@ -361,8 +407,23 @@ def merge_manifests(args: argparse.Namespace) -> None:
     missing = expected - found
     if missing:
         fail(f"missing target manifests: {', '.join(sorted(missing))}")
+    if len(manifests) != len(expected):
+        fail("expected exactly one manifest per SDK target")
+    versions = manifests[0].get("versions", {})
+    schema_version = versions.get("sdk_schema_version")
+    for item in manifests:
+        metadata = item.get("metadata", {})
+        if item.get("tag") != args.tag or metadata.get("tag") != args.tag:
+            fail(f"manifest tag mismatch for {item['target']}")
+        if (
+            not schema_version
+            or item.get("versions") != versions
+            or metadata.get("versions") != versions
+            or metadata.get("schema_version") != schema_version
+        ):
+            fail(f"manifest version contract mismatch for {item['target']}")
     merged = {
-        "schema_version": 1,
+        "schema_version": schema_version,
         "tag": args.tag,
         "targets": sorted(manifests, key=lambda item: item["target"]),
     }
