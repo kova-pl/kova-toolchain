@@ -16,6 +16,7 @@ from pathlib import Path
 
 TEXT_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".c", ".cc", ".cpp", ".txt", ".py", ".sh", ".ps1"}
 TEXT_NAMES = {"LICENSE", "NOTICE", "COPYING", "README"}
+SDK_SCHEMA_VERSION = 2
 AWS_LC_SOURCE_STAMP = ".aws-lc-source.json"
 AWS_LC_PIN_FIELDS = ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")
 
@@ -24,10 +25,35 @@ def fail(message: str) -> None:
     raise SystemExit(f"error: {message}")
 
 
+def require_sdk_schema_version(version: object) -> None:
+    if type(version) is not int or version != SDK_SCHEMA_VERSION:
+        fail(f"SDK schema version must be the integer {SDK_SCHEMA_VERSION}, got {version!r}")
+
+
+def require_sdk_versions(versions: object) -> dict:
+    if not isinstance(versions, dict):
+        fail("SDK versions must be a JSON object")
+    require_sdk_schema_version(versions.get("sdk_schema_version"))
+    for field in AWS_LC_PIN_FIELDS:
+        value = versions.get(field)
+        if not isinstance(value, str) or not value.strip():
+            fail(f"SDK versions require a non-empty {field}")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", versions["aws_lc_sha256"]):
+        fail("SDK versions require aws_lc_sha256 to be a 64-digit hexadecimal digest")
+    return versions
+
+
+def require_sdk_metadata_versions(metadata: object) -> dict:
+    if not isinstance(metadata, dict):
+        fail("SDK metadata must be a JSON object")
+    require_sdk_schema_version(metadata.get("schema_version"))
+    return require_sdk_versions(metadata.get("versions"))
+
+
 def load_json(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         fail(f"cannot read JSON {path}: {exc}")
     if not isinstance(value, dict):
         fail(f"JSON root must be an object: {path}")
@@ -271,9 +297,9 @@ def require_static_layout(root: Path, target: str) -> None:
 def require_aws_lc(root: Path, target: str, versions: dict) -> None:
     artifacts = aws_lc_artifacts(target)
     require_artifacts(root, artifacts)
-    version = versions.get("aws_lc_version")
+    version = versions["aws_lc_version"]
     definitions = (root / "include/openssl/base.h").read_text(encoding="utf-8").splitlines()
-    if not version or "#define OPENSSL_IS_AWSLC" not in definitions or (
+    if "#define OPENSSL_IS_AWSLC" not in definitions or (
         f'#define AWSLC_VERSION_NUMBER_STRING "{version}"' not in definitions
     ):
         fail(f"SDK headers do not match the pinned AWS-LC version {version!r}")
@@ -338,7 +364,7 @@ def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False
 def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
     root = Path(args.sdk_dir).resolve()
     versions_path = Path(args.version_file)
-    versions = load_json(versions_path)
+    versions = require_sdk_versions(load_json(versions_path))
     target = args.target
     if target not in versions.get("targets", []):
         fail(f"target {target!r} is not in the version contract")
@@ -424,21 +450,17 @@ def merge_manifests(args: argparse.Namespace) -> None:
         fail(f"missing target manifests: {', '.join(sorted(missing))}")
     if len(manifests) != len(expected):
         fail("expected exactly one manifest per SDK target")
-    versions = manifests[0].get("versions", {})
-    schema_version = versions.get("sdk_schema_version")
+    versions = manifests[0].get("versions")
     for item in manifests:
-        metadata = item.get("metadata", {})
+        metadata = item.get("metadata")
+        metadata_versions = require_sdk_metadata_versions(metadata)
+        manifest_versions = require_sdk_versions(item.get("versions"))
         if item.get("tag") != args.tag or metadata.get("tag") != args.tag:
             fail(f"manifest tag mismatch for {item['target']}")
-        if (
-            not schema_version
-            or item.get("versions") != versions
-            or metadata.get("versions") != versions
-            or metadata.get("schema_version") != schema_version
-        ):
+        if manifest_versions != versions or metadata_versions != versions:
             fail(f"manifest version contract mismatch for {item['target']}")
     merged = {
-        "schema_version": schema_version,
+        "schema_version": SDK_SCHEMA_VERSION,
         "tag": args.tag,
         "targets": sorted(manifests, key=lambda item: item["target"]),
     }

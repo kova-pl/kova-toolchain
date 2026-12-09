@@ -12,6 +12,12 @@ TOOL = ROOT / "scripts" / "relocate_and_pack.py"
 VERSIONS_PATH = ROOT / "toolchain.versions.json"
 VERSIONS = json.loads(VERSIONS_PATH.read_text(encoding="utf-8"))
 TAG = "llvm-23.1.6-sdk-v2"
+INVALID_CONTRACT_FIELDS = (
+    ("aws_lc_version", None), ("aws_lc_version", ""),
+    ("aws_lc_url", None), ("aws_lc_url", ""),
+    ("aws_lc_sha256", None), ("aws_lc_sha256", ""), ("aws_lc_sha256", "g" * 64),
+    ("sdk_schema_version", None), ("sdk_schema_version", 1), ("sdk_schema_version", 2.0),
+)
 
 
 class RelocateAndPackTests(unittest.TestCase):
@@ -210,6 +216,58 @@ class RelocateAndPackTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
+
+    def test_merge_rejects_invalid_aws_lc_provenance_and_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "merged"
+            for key, value in (*INVALID_CONTRACT_FIELDS, ("schema_version", "2")):
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if key in versions:
+                        if value is None:
+                            del versions[key]
+                        else:
+                            versions[key] = value
+                    metadata_schema = value if key == "schema_version" else versions.get("sdk_schema_version")
+                    for target in VERSIONS["targets"]:
+                        manifest = {
+                            "target": target, "tag": TAG, "versions": versions,
+                            "archive": f"{target}.tar.zst", "sha256": "0" * 64,
+                            "metadata": {"tag": TAG, "schema_version": metadata_schema, "versions": versions},
+                        }
+                        (root / f"{target}.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    res = self.run_tool(
+                        "merge-manifests", "--input-dir", str(root), "--tag", TAG, "--output-dir", str(output),
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if "schema_version" in key else key, res.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_pack_rejects_invalid_aws_lc_provenance_and_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            output = root / "out"
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            versions_file = root / "versions.json"
+            for key, value in INVALID_CONTRACT_FIELDS:
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if value is None:
+                        del versions[key]
+                    else:
+                        versions[key] = value
+                    versions_file.write_text(json.dumps(versions), encoding="utf-8")
+                    res = self.run_tool(
+                        "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                        "--version-file", str(versions_file), "--tag", TAG, "--output-dir", str(output),
+                        "--required-artifact", "lib/libcrypto.a",
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if key == "sdk_schema_version" else key, res.stderr)
+                    self.assertFalse((sdk / "sdk-metadata.json").exists())
+                    self.assertFalse(output.exists())
 
     def test_pack_checks_aws_lc_source_stamp_against_requested_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,12 +12,17 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "verify_relocation.py"
+VERSIONS = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(ROOT / "scripts"))
 from relocate_and_pack import deterministic_tar
 import verify_relocation
 
 
 class VerifyRelocationGuardsTests(unittest.TestCase):
+    def write_metadata(self, sdk, target, **overrides):
+        metadata = {"target": target, "schema_version": VERSIONS["sdk_schema_version"], "versions": VERSIONS}
+        (sdk / "sdk-metadata.json").write_text(json.dumps(metadata | overrides), encoding="utf-8")
+
     def run_tool(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(TOOL), *args],
@@ -172,7 +177,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             (sdk / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake").write_text(
                 f'set(LEAK "{producer}")\n', encoding="utf-8"
             )
-            (sdk / "sdk-metadata.json").write_text('{"target":"linux-x86_64"}\n', encoding="utf-8")
+            self.write_metadata(sdk, "linux-x86_64")
             archive = Path(tmp) / "leak.tar.zst"
             deterministic_tar(sdk, archive)
             res = self.run_tool(
@@ -192,7 +197,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 root = Path(tmp)
                 sdk = root / "sdk"
                 (sdk / "lib").mkdir(parents=True)
-                (sdk / "sdk-metadata.json").write_text(json.dumps({"target": target}), encoding="utf-8")
+                self.write_metadata(sdk, target)
                 (sdk / "lib" / library).write_bytes(b"shared")
                 archive = root / "shared.tar.zst"
                 deterministic_tar(sdk, archive)
@@ -210,7 +215,7 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 root = Path(tmp)
                 sdk = root / "sdk"
                 sdk.mkdir()
-                (sdk / "sdk-metadata.json").write_text(json.dumps({"target": target}), encoding="utf-8")
+                self.write_metadata(sdk, target)
                 archive = root / "missing-crypto.tar.zst"
                 deterministic_tar(sdk, archive)
                 res = self.run_tool(
@@ -218,6 +223,35 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(f"lib/{archive_name}", res.stderr)
+
+    def test_verifier_rejects_invalid_aws_lc_provenance_and_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            sdk.mkdir()
+            archive = root / "bad-metadata.tar.zst"
+            for key, value in (
+                ("aws_lc_version", None), ("aws_lc_version", ""),
+                ("aws_lc_url", None), ("aws_lc_url", ""),
+                ("aws_lc_sha256", None), ("aws_lc_sha256", ""), ("aws_lc_sha256", "g" * 64),
+                ("sdk_schema_version", "2"), ("schema_version", 1), ("schema_version", 2.0),
+            ):
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if key == "schema_version":
+                        self.write_metadata(sdk, "macos-arm64", schema_version=value)
+                    else:
+                        if value is None:
+                            del versions[key]
+                        else:
+                            versions[key] = value
+                        self.write_metadata(sdk, "macos-arm64", versions=versions)
+                    deterministic_tar(sdk, archive)
+                    res = self.run_tool(
+                        "--archive", str(archive), "--target", "macos-arm64", "--producer-prefix", str(root / "producer"),
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if "schema_version" in key else key, res.stderr)
 
     def test_windows_binary_audit_rejects_crypto_dll_imports(self):
         output = "    KERNEL32.dll\n    CRYPTO.dll\n"

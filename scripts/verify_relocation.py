@@ -14,7 +14,14 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from relocate_and_pack import is_crypto_dll, prefix_variants, require_aws_lc, require_static_layout
+from relocate_and_pack import (
+    is_crypto_dll,
+    load_json,
+    prefix_variants,
+    require_aws_lc,
+    require_sdk_metadata_versions,
+    require_static_layout,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,10 +36,7 @@ def read_metadata(sdk: Path) -> dict:
     path = sdk / "sdk-metadata.json"
     if not path.exists():
         fail(f"missing sdk-metadata.json under {sdk}")
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        fail(f"invalid sdk-metadata.json: {exc}")
+    return load_json(path)
 
 
 def extract(archive: Path, destination: Path) -> None:
@@ -251,6 +255,7 @@ def verify(args: argparse.Namespace) -> None:
         sdk = work / "sdk"
         extract(archive, sdk)
         metadata = read_metadata(sdk)
+        versions = require_sdk_metadata_versions(metadata)
         if metadata.get("target") != args.target:
             fail(f"metadata target {metadata.get('target')!r} != {args.target!r}")
         require_static_layout(sdk, args.target)
@@ -259,7 +264,7 @@ def verify(args: argparse.Namespace) -> None:
             fail("producer prefix leaked into consumer SDK:\n" + "\n".join(leaks[:20]))
         if args.target.startswith("linux-"):
             assert_linux_static_layout(sdk)
-        require_aws_lc(sdk, args.target, metadata.get("versions", {}))
+        require_aws_lc(sdk, args.target, versions)
         exe = build_smoke(sdk, args.target, work)
         run_checked([str(exe)], work)
         if args.target.startswith("linux-"):
