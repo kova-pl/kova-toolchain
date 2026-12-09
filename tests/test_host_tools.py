@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import contextlib
 import platform
 import shutil
 import subprocess
@@ -8,10 +9,16 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import pack_host_tools
+
 TAG = "llvm-23.1.6-host-tools-v1"
 TARGETS = ("linux-aarch64", "linux-x86_64", "macos-arm64")
 NATIVE_TARGET = {
@@ -151,6 +158,45 @@ class HostToolsTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("upstream SHA-256 mismatch", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_pack_hashes_and_extracts_a_private_copy_of_the_archive(self):
+        self.fixture()
+        original = self.root / "external" / "upstream.tar.zst"
+        original.parent.mkdir()
+        shutil.copyfile(self.archive, original)
+        self.archive.unlink()
+        observed = []
+        real_sha256_file = pack_host_tools.sha256_file
+        real_extract = pack_host_tools.extract
+
+        def intercept_hash(path):
+            observed.append(path)
+            digest = real_sha256_file(path)
+            original.write_bytes(b"changed after staging")
+            return digest
+
+        def intercept_extract(path, *args, **kwargs):
+            observed.append(path)
+            self.assertNotEqual(path.resolve(), original.resolve())
+            self.assertEqual(path.resolve(), observed[0].resolve())
+            return real_extract(path, *args, **kwargs)
+
+        args = SimpleNamespace(
+            target="linux-x86_64",
+            version_file=self.versions,
+            archive_path=original,
+            work_dir=self.work,
+            output_dir=self.output,
+            tag=TAG,
+        )
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(pack_host_tools, "sha256_file", intercept_hash), \
+                mock.patch.object(pack_host_tools, "extract", intercept_extract):
+            pack_host_tools.pack(args)
+        self.assertEqual(original.read_bytes(), b"changed after staging")
+        self.assertEqual(observed[0].parent, observed[1].parent)
+        self.assertTrue(observed[0].resolve().is_relative_to(self.work.resolve()))
+        self.assertTrue(observed[1].resolve().is_relative_to(self.work.resolve()))
 
     def test_pack_rejects_missing_or_nonexecutable_tools_and_empty_resources(self):
         cases = (

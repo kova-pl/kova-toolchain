@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -111,7 +112,8 @@ def pack(args: argparse.Namespace) -> None:
             upstream = work / asset
             download(versions["upstream_url"], upstream)
         else:
-            upstream = args.archive_path.resolve()
+            upstream = work / "upstream.tar.zst"
+            shutil.copyfile(args.archive_path, upstream)
         digest = sha256_file(upstream)
         if digest != expected:
             fail(f"upstream SHA-256 mismatch for {asset}: expected {expected}, got {digest}")
