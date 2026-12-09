@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -13,13 +12,17 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "verify_relocation.py"
-PACK = ROOT / "scripts" / "relocate_and_pack.py"
-
+VERSIONS = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(ROOT / "scripts"))
+from relocate_and_pack import deterministic_tar
 import verify_relocation
 
 
 class VerifyRelocationGuardsTests(unittest.TestCase):
+    def write_metadata(self, sdk, target, **overrides):
+        metadata = {"target": target, "schema_version": VERSIONS["sdk_schema_version"], "versions": VERSIONS}
+        (sdk / "sdk-metadata.json").write_text(json.dumps(metadata | overrides), encoding="utf-8")
+
     def run_tool(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(TOOL), *args],
@@ -174,19 +177,9 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             (sdk / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake").write_text(
                 f'set(LEAK "{producer}")\n', encoding="utf-8"
             )
-            (sdk / "sdk-metadata.json").write_text('{"target":"linux-x86_64"}\n', encoding="utf-8")
-            output = Path(tmp) / "dist"
-            pack = subprocess.run(
-                [
-                    sys.executable, "-B", str(PACK), "pack", "--target", "linux-x86_64",
-                    "--sdk-dir", str(sdk), "--version-file", str(ROOT / "toolchain.versions.json"),
-                    "--tag", "test", "--output-dir", str(output),
-                    "--required-artifact", "sdk-metadata.json",
-                ],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(pack.returncode, 0, pack.stderr)
-            archive = next(output.glob("*.tar.zst"))
+            self.write_metadata(sdk, "linux-x86_64")
+            archive = Path(tmp) / "leak.tar.zst"
+            deterministic_tar(sdk, archive)
             res = self.run_tool(
                 "--archive", str(archive), "--target", "linux-x86_64",
                 "--producer-prefix", str(producer), "--work-dir", str(Path(tmp) / "consumer"),
@@ -195,31 +188,77 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             self.assertIn("producer prefix leaked", res.stderr)
 
     def test_reports_shared_library_before_static_layout_check(self):
+        for target, library in (
+            ("linux-x86_64", "libcrypto.so.1"),
+            ("macos-arm64", "libssl.dylib"),
+            ("windows-x86_64", "LIBCRYPTO-3-X64.DLL"),
+        ):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sdk = root / "sdk"
+                (sdk / "lib").mkdir(parents=True)
+                self.write_metadata(sdk, target)
+                (sdk / "lib" / library).write_bytes(b"shared")
+                archive = root / "shared.tar.zst"
+                deterministic_tar(sdk, archive)
+                res = self.run_tool(
+                    "--archive", str(archive), "--target", target,
+                    "--producer-prefix", str(root / "producer"), "--work-dir", str(root / "consumer"),
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("forbidden shared libraries", res.stderr)
+                self.assertIn(library, res.stderr)
+
+    def test_verifier_requires_aws_lc_on_non_linux_targets(self):
+        for target, archive_name in (("macos-arm64", "libssl.a"), ("windows-x86_64", "ssl.lib")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sdk = root / "sdk"
+                sdk.mkdir()
+                self.write_metadata(sdk, target)
+                archive = root / "missing-crypto.tar.zst"
+                deterministic_tar(sdk, archive)
+                res = self.run_tool(
+                    "--archive", str(archive), "--target", target, "--producer-prefix", str(root / "producer"),
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"lib/{archive_name}", res.stderr)
+
+    def test_verifier_rejects_invalid_aws_lc_provenance_and_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
-            producer = Path(tmp) / "producer-sdk"
-            sdk = Path(tmp) / "sdk"
+            root = Path(tmp)
+            sdk = root / "sdk"
             sdk.mkdir()
-            (sdk / "sdk-metadata.json").write_text('{"target":"linux-x86_64"}\n', encoding="utf-8")
-            (sdk / "lib").mkdir()
-            (sdk / "lib" / "libLLVM.so").write_bytes(b"shared")
-            output = Path(tmp) / "dist"
-            pack = subprocess.run(
-                [
-                    sys.executable, "-B", str(PACK), "pack", "--target", "linux-x86_64",
-                    "--sdk-dir", str(sdk), "--version-file", str(ROOT / "toolchain.versions.json"),
-                    "--tag", "test", "--output-dir", str(output),
-                    "--required-artifact", "sdk-metadata.json",
-                ],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(pack.returncode, 0, pack.stderr)
-            archive = next(output.glob("*.tar.zst"))
-            res = self.run_tool(
-                "--archive", str(archive), "--target", "linux-x86_64",
-                "--producer-prefix", str(producer), "--work-dir", str(Path(tmp) / "consumer"),
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("forbidden shared libraries", res.stderr)
+            archive = root / "bad-metadata.tar.zst"
+            for key, value in (
+                ("aws_lc_version", None), ("aws_lc_version", ""),
+                ("aws_lc_url", None), ("aws_lc_url", ""),
+                ("aws_lc_sha256", None), ("aws_lc_sha256", ""), ("aws_lc_sha256", "g" * 64),
+                ("sdk_schema_version", "2"), ("schema_version", 1), ("schema_version", 2.0),
+            ):
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if key == "schema_version":
+                        self.write_metadata(sdk, "macos-arm64", schema_version=value)
+                    else:
+                        if value is None:
+                            del versions[key]
+                        else:
+                            versions[key] = value
+                        self.write_metadata(sdk, "macos-arm64", versions=versions)
+                    deterministic_tar(sdk, archive)
+                    res = self.run_tool(
+                        "--archive", str(archive), "--target", "macos-arm64", "--producer-prefix", str(root / "producer"),
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if "schema_version" in key else key, res.stderr)
+
+    def test_windows_binary_audit_rejects_crypto_dll_imports(self):
+        output = "    KERNEL32.dll\n    CRYPTO.dll\n"
+        with mock.patch.object(verify_relocation.shutil, "which", return_value="dumpbin"), \
+                mock.patch.object(verify_relocation, "run_checked", return_value=mock.Mock(stdout=output)):
+            with self.assertRaisesRegex(SystemExit, "depends on a crypto DLL"):
+                verify_relocation.audit_windows_binary(Path("smoke.exe"))
 
     def test_extract_closes_and_removes_temporary_tar(self):
         if not (shutil.which("zstd") and shutil.which("tar")):
@@ -255,30 +294,15 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
             self.assertEqual(len(seen), 1)
             self.assertFalse(seen[0].exists())
 
-    def test_smoke_openssl_dependency_is_linux_only(self):
+    def test_smoke_checks_aws_lc_version_digest_and_tls_on_every_target(self):
         main = (ROOT / "tests" / "relocation_smoke" / "main.cpp").read_text(encoding="utf-8")
         cmake = (ROOT / "tests" / "relocation_smoke" / "CMakeLists.txt").read_text(encoding="utf-8")
-        include_guard = re.fullmatch(
-            r'.*?#if defined\(KOVA_SMOKE_HAS_OPENSSL\)\n#include <openssl/sha\.h>\n#endif\n.*',
-            main,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(include_guard)
-        self.assertIn(
-            "#if defined(KOVA_SMOKE_HAS_OPENSSL)\n"
-            "  unsigned char digest[SHA256_DIGEST_LENGTH];\n"
-            "  SHA256(",
-            main,
-        )
-        self.assertIn('#else\n  std::puts("openssl-smoke=disabled");', main)
-        self.assertNotRegex(main, r"#include <openssl/sha\.h>\n\n")
-        compiler_define = re.search(
-            r'if\(KOVA_TARGET STREQUAL "linux-x86_64" OR KOVA_TARGET STREQUAL "linux-aarch64"\)\n'
-            r'\s+target_compile_definitions\(kova_relocation_smoke PRIVATE KOVA_SMOKE_HAS_OPENSSL=1\)',
-            cmake,
-        )
-        self.assertIsNotNone(compiler_define)
-        self.assertEqual(cmake.count("KOVA_SMOKE_HAS_OPENSSL"), 1)
+        self.assertIn("defined(OPENSSL_IS_AWSLC) || !defined(OPENSSL_THREADS)", main)
+        self.assertIn("std::strcmp(awslc_version_string(), AWSLC_VERSION_STRING)", main)
+        self.assertIn("std::memcmp(digest, expected, sizeof(expected))", main)
+        self.assertIn("SSL_CTX_new(TLS_method())", main)
+        for archive in ("libssl.a", "libcrypto.a", "ssl.lib", "crypto.lib"):
+            self.assertIn(f'"${{KOVA_SDK_DIR}}/lib/{archive}"', cmake)
 
     def test_build_smoke_uses_musl_static_probe_and_link_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,10 +436,11 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 for key, path in hints.items():
                     self.assertIn(f"{key}={path.as_posix()}", cache)
                 links = (build / "smoke-links.txt").read_text(encoding="utf-8").split(";")
-                linked_archives = ("libzs.lib", "zstd.lib", *optional_libraries)
                 self.assertEqual(links, [
                     "LLVMCore", "LLVMSupport", "lldCommon", "lldCOFF", "lldWasm",
-                    *((vcpkg / "lib" / name).as_posix() for name in linked_archives),
+                    (vcpkg / "lib/libzs.lib").as_posix(), (vcpkg / "lib/zstd.lib").as_posix(),
+                    (sdk / "lib/ssl.lib").as_posix(), (sdk / "lib/crypto.lib").as_posix(), "ws2_32",
+                    *((vcpkg / "lib" / name).as_posix() for name in optional_libraries),
                 ])
 
     def test_smoke_cmake_contains_platform_relocation_flags(self):

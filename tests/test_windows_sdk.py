@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "scripts" / "build_windows_sdk.ps1"
+VERSIONS = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
 
 
 class WindowsSdkContractTests(unittest.TestCase):
@@ -27,11 +29,22 @@ class WindowsSdkContractTests(unittest.TestCase):
             "lib/lldCommon.lib",
             "lib/lldCOFF.lib",
             "lib/lldWasm.lib",
+            "lib/crypto.lib",
+            "lib/ssl.lib",
+            "include/openssl/base.h",
+            "include/openssl/service_indicator.h",
+            "include/openssl/sha.h",
+            "include/openssl/ssl.h",
+            "share/licenses/AWS-LC.txt",
         ):
             path = sdk / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             text = "set(LLVM_VERSION 23.1.6)\n" if "LLVMConfig" in relative else "LLD\n"
             path.write_text(text, encoding="utf-8")
+        (sdk / "include/openssl/base.h").write_text(
+            f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{VERSIONS["aws_lc_version"]}"\n',
+            encoding="utf-8",
+        )
         for names in libraries.values():
             for name in names:
                 path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
@@ -46,11 +59,10 @@ class WindowsSdkContractTests(unittest.TestCase):
         )
 
     def test_contract_values_match_versions_file(self):
-        contract = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
         script = BUILD.read_text(encoding="utf-8")
-        self.assertEqual(contract["llvm_version"], "23.1.6")
+        self.assertEqual(VERSIONS["llvm_version"], "23.1.6")
         self.assertEqual(
-            contract["llvm_windows_sha256"],
+            VERSIONS["llvm_windows_sha256"],
             "7623f582089983c1cb51030cf1996514b19464e5669099571b399e8543770155",
         )
         self.assertIn("llvm_windows_asset", script)
@@ -59,6 +71,13 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertIn("libxml2:x64-windows-static", script)
         self.assertIn("MultiThreaded", script)
         self.assertIn("Get-FileHash", script)
+        aws_lc = script[script.index('Write-Host "[4/5]'):script.index('Write-Host "[5/5]')]
+        for arg in (
+            "Get-Command nasm", "$contract.aws_lc_url", "$contract.aws_lc_sha256",
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", "-DBUILD_SHARED_LIBS=OFF",
+            "-DBUILD_TESTING=OFF", "-DBUILD_TOOL=OFF", "-DOPENSSL_NO_ASM=OFF",
+        ):
+            self.assertIn(arg, aws_lc)
 
     def test_required_artifacts_and_static_crt_checks(self):
         script = BUILD.read_text(encoding="utf-8")
@@ -92,11 +111,58 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertEqual(plan["target"], "windows-x86_64")
         self.assertEqual(plan["llvm_version"], "23.1.6")
         self.assertEqual(plan["static_crt"], "MultiThreaded")
+        self.assertEqual(plan["aws_lc_version"], VERSIONS["aws_lc_version"])
+        self.assertIn("lib/crypto.lib", plan["required_artifacts"])
+        self.assertIn("lib/ssl.lib", plan["required_artifacts"])
         self.assertIn("vcpkg_packages", plan)
         groups = {item["name"]: item for item in plan["required_static_library_groups"]}
         self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"])
         self.assertEqual(groups["zstd"]["accepted"], ["zstd.lib", "zstd_static.lib"])
         self.assertEqual(groups["libxml2"]["accepted"], ["libxml2.lib", "libxml2s.lib"])
+
+    def test_relative_sdk_paths_use_powershell_location(self):
+        powershell = self.powershell()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            location = root / "work dir"
+            location.mkdir()
+            env = os.environ | {
+                "KOVA_TEST_BUILD": str(BUILD), "RUNNER_TEMP": "runner temp", "VCPKG_INSTALLATION_ROOT": "",
+            }
+            for sdk_arg, relative in (
+                ("-SdkDir 'sdk with spaces'", Path("sdk with spaces")),
+                ("", Path("runner temp/kova-toolchain-sdk-windows-x86_64")),
+            ):
+                with self.subTest(sdk_arg=sdk_arg):
+                    result = subprocess.run(
+                        [
+                            powershell, "-NoProfile", "-Command",
+                            "Set-Location -LiteralPath 'work dir' -ErrorAction Stop\n"
+                            f"& $env:KOVA_TEST_BUILD -PrintPlan {sdk_arg}",
+                        ],
+                        cwd=root, env=env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    plan = json.loads(result.stdout)
+                    self.assertEqual(Path(plan["sdk_dir"]), location / relative)
+                    self.assertEqual(Path(plan["vcpkg_installed"]), location / relative / "vcpkg-installed")
+
+    def test_verify_only_rejects_missing_aws_lc_archive_and_crypto_dll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = self.create_sdk(
+                Path(tmp), {"zlib": ("libzs.lib",), "zstd": ("zstd.lib",), "libxml2": ("libxml2.lib",)},
+            )
+            archive = sdk / "lib/crypto.lib"
+            archive.unlink()
+            missing = self.verify_only(sdk)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing lib/crypto.lib", missing.stderr)
+
+            archive.touch()
+            (sdk / "lib/libcrypto-3-x64.dll").touch()
+            shared = self.verify_only(sdk)
+            self.assertNotEqual(shared.returncode, 0)
+            self.assertIn("forbidden crypto DLL", shared.stderr)
 
     def test_verify_only_accepts_zlib_1_4_and_legacy_archive_names(self):
         for zlib_name in ("libzs.lib", "zs.lib", "zlib.lib"):

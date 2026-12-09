@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -15,16 +16,44 @@ from pathlib import Path
 
 TEXT_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".c", ".cc", ".cpp", ".txt", ".py", ".sh", ".ps1"}
 TEXT_NAMES = {"LICENSE", "NOTICE", "COPYING", "README"}
+SDK_SCHEMA_VERSION = 2
+AWS_LC_SOURCE_STAMP = ".aws-lc-source.json"
+AWS_LC_PIN_FIELDS = ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")
 
 
 def fail(message: str) -> None:
     raise SystemExit(f"error: {message}")
 
 
+def require_sdk_schema_version(version: object) -> None:
+    if type(version) is not int or version != SDK_SCHEMA_VERSION:
+        fail(f"SDK schema version must be the integer {SDK_SCHEMA_VERSION}, got {version!r}")
+
+
+def require_sdk_versions(versions: object) -> dict:
+    if not isinstance(versions, dict):
+        fail("SDK versions must be a JSON object")
+    require_sdk_schema_version(versions.get("sdk_schema_version"))
+    for field in AWS_LC_PIN_FIELDS:
+        value = versions.get(field)
+        if not isinstance(value, str) or not value.strip():
+            fail(f"SDK versions require a non-empty {field}")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", versions["aws_lc_sha256"]):
+        fail("SDK versions require aws_lc_sha256 to be a 64-digit hexadecimal digest")
+    return versions
+
+
+def require_sdk_metadata_versions(metadata: object) -> dict:
+    if not isinstance(metadata, dict):
+        fail("SDK metadata must be a JSON object")
+    require_sdk_schema_version(metadata.get("schema_version"))
+    return require_sdk_versions(metadata.get("versions"))
+
+
 def load_json(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         fail(f"cannot read JSON {path}: {exc}")
     if not isinstance(value, dict):
         fail(f"JSON root must be an object: {path}")
@@ -238,6 +267,60 @@ def require_artifacts(root: Path, required: list[str]) -> None:
         fail("SDK is missing required artifacts:\n" + "\n".join(missing))
 
 
+def aws_lc_artifacts(target: str) -> list[str]:
+    archives = ["lib/ssl.lib", "lib/crypto.lib"] if target == "windows-x86_64" else [
+        "lib/libssl.a", "lib/libcrypto.a",
+    ]
+    return archives + [
+        "include/openssl/base.h", "include/openssl/service_indicator.h",
+        "include/openssl/sha.h", "include/openssl/ssl.h", "share/licenses/AWS-LC.txt",
+    ]
+
+
+def is_crypto_dll(name: str) -> bool:
+    return re.fullmatch(r"(?:lib)?(?:crypto|ssl).*\.dll", name, re.IGNORECASE) is not None
+
+
+def require_static_layout(root: Path, target: str) -> None:
+    if target == "windows-x86_64":
+        shared = sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if is_crypto_dll(path.name))
+    else:
+        shared = sorted(
+            path.relative_to(root).as_posix()
+            for pattern in ("*.so", "*.so.*", "*.dylib")
+            for path in root.rglob(pattern)
+        )
+    if shared:
+        fail("SDK contains forbidden shared libraries:\n" + "\n".join(shared[:20]))
+
+
+def require_aws_lc(root: Path, target: str, versions: dict) -> None:
+    artifacts = aws_lc_artifacts(target)
+    require_artifacts(root, artifacts)
+    version = versions["aws_lc_version"]
+    definitions = (root / "include/openssl/base.h").read_text(encoding="utf-8").splitlines()
+    if "#define OPENSSL_IS_AWSLC" not in definitions or (
+        f'#define AWSLC_VERSION_NUMBER_STRING "{version}"' not in definitions
+    ):
+        fail(f"SDK headers do not match the pinned AWS-LC version {version!r}")
+    for path in artifacts[:2]:
+        with (root / path).open("rb") as archive:
+            if archive.read(8) != b"!<arch>\n":
+                fail(f"AWS-LC library is not a static archive: {path}")
+
+
+def check_aws_lc_source_stamp(root: Path, versions: dict, required: bool) -> None:
+    stamp = root / AWS_LC_SOURCE_STAMP
+    if not stamp.exists() and not stamp.is_symlink():
+        if required:
+            fail(f"SDK is missing AWS-LC source stamp: {stamp.name}")
+        return
+    pin = load_json(stamp)
+    for field in AWS_LC_PIN_FIELDS:
+        if field not in pin or pin[field] != versions.get(field):
+            fail(f"AWS-LC source stamp does not match the version contract: {field}")
+
+
 def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False) -> None:
     import subprocess
 
@@ -281,7 +364,7 @@ def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False
 def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
     root = Path(args.sdk_dir).resolve()
     versions_path = Path(args.version_file)
-    versions = load_json(versions_path)
+    versions = require_sdk_versions(load_json(versions_path))
     target = args.target
     if target not in versions.get("targets", []):
         fail(f"target {target!r} is not in the version contract")
@@ -291,7 +374,7 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
             "lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
             "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
             "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "lib/libz.a", "lib/libzstd.a",
             "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
         ],
         "linux-aarch64": [
@@ -299,7 +382,7 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
             "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
             "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
             "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-            "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+            "lib/libz.a", "lib/libzstd.a",
             "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
         ],
         "macos-arm64": [
@@ -327,7 +410,11 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
         pass
     else:
         fail("output directory must not be inside the SDK directory")
+    require_static_layout(root, target)
     require_artifacts(root, required)
+    require_aws_lc(root, target, versions)
+    check_aws_lc_source_stamp(root, versions, args.require_aws_lc_stamp)
+    required = sorted(set(required + aws_lc_artifacts(target)))
     metadata = metadata_for(target, args.tag, versions, root, required)
     write_json(root / "sdk-metadata.json", metadata)
     archive = output / f"kova-toolchain-{args.tag}-{target}.tar.zst"
@@ -361,8 +448,19 @@ def merge_manifests(args: argparse.Namespace) -> None:
     missing = expected - found
     if missing:
         fail(f"missing target manifests: {', '.join(sorted(missing))}")
+    if len(manifests) != len(expected):
+        fail("expected exactly one manifest per SDK target")
+    versions = manifests[0].get("versions")
+    for item in manifests:
+        metadata = item.get("metadata")
+        metadata_versions = require_sdk_metadata_versions(metadata)
+        manifest_versions = require_sdk_versions(item.get("versions"))
+        if item.get("tag") != args.tag or metadata.get("tag") != args.tag:
+            fail(f"manifest tag mismatch for {item['target']}")
+        if manifest_versions != versions or metadata_versions != versions:
+            fail(f"manifest version contract mismatch for {item['target']}")
     merged = {
-        "schema_version": 1,
+        "schema_version": SDK_SCHEMA_VERSION,
         "tag": args.tag,
         "targets": sorted(manifests, key=lambda item: item["target"]),
     }
@@ -389,6 +487,7 @@ def parser() -> argparse.ArgumentParser:
     pack_parser.add_argument("--tag", required=True)
     pack_parser.add_argument("--output-dir", required=True)
     pack_parser.add_argument("--required-artifact", action="append", default=[])
+    pack_parser.add_argument("--require-aws-lc-stamp", action="store_true")
     pack_parser.set_defaults(func=lambda a: pack(a, a.required_artifact or None))
 
     merge_parser = commands.add_parser("merge-manifests")

@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,13 @@ FORBIDDEN = (
 
 
 class RepositoryHygieneTests(unittest.TestCase):
+    def test_aws_lc_pin_names_a_release_and_has_a_complete_sha256(self):
+        versions = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
+        version = versions["aws_lc_version"]
+        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertEqual(versions["aws_lc_url"], f"https://github.com/aws/aws-lc/archive/refs/tags/v{version}.tar.gz")
+        self.assertRegex(versions["aws_lc_sha256"], r"^[0-9a-f]{64}$")
+
     def test_no_forbidden_strings(self):
         offenders = []
         for path in sorted(ROOT.rglob("*")):

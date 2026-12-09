@@ -95,8 +95,9 @@ PY
 
 LLVM_VERSION="$(json_value llvm_version)"
 MUSL_VERSION="$(json_value musl_version)"
-OPENSSL_VERSION="$(json_value openssl_version)"
-OPENSSL_SHA256="$(json_value openssl_sha256)"
+AWS_LC_VERSION="$(json_value aws_lc_version)"
+AWS_LC_URL="$(json_value aws_lc_url)"
+AWS_LC_SHA256="$(json_value aws_lc_sha256)"
 ZLIB_VERSION="$(json_value zlib_version)"
 ZSTD_VERSION="$(json_value zstd_version)"
 MACOS_DEPLOYMENT_TARGET="$(json_value macos_deployment_target)"
@@ -121,14 +122,17 @@ REQUIRED_ARCHIVES=(
     "lib/libc++abi.a"
     "lib/libz.a"
     "lib/libzstd.a"
+    "lib/libssl.a"
+    "lib/libcrypto.a"
+    "include/openssl/base.h"
+    "include/openssl/service_indicator.h"
+    "include/openssl/sha.h"
+    "include/openssl/ssl.h"
+    "share/licenses/AWS-LC.txt"
 )
 if [[ "$OS_KIND" == "linux" ]]; then
     REQUIRED_ARCHIVES+=(
         "lib/libunwind.a"
-        "lib/libssl.a"
-        "lib/libcrypto.a"
-        "include/openssl/configuration.h"
-        "share/licenses/OpenSSL.txt"
         "sysroot/lib/crt1.o"
         "sysroot/lib/libc.a"
     )
@@ -137,19 +141,20 @@ fi
 if [[ "$PRINT_PLAN" -eq 1 ]]; then
     python3 - "$TARGET" "$OS_KIND" "$ARCH" "$LLVM_VERSION" "$LLVM_TARGETS" \
         "$MUSL_TRIPLE" "$SDK_DIR" "$MUSL_DIR" "$MUSL_VERSION" \
-        "$MACOS_DEPLOYMENT_TARGET" "${REQUIRED_ARCHIVES[@]}" <<'PY'
+        "$MACOS_DEPLOYMENT_TARGET" "$AWS_LC_VERSION" "${REQUIRED_ARCHIVES[@]}" <<'PY'
 import json
 import sys
 
 (
     target, os_kind, arch, llvm_version, llvm_targets, musl_triple, sdk_dir,
-    musl_dir, musl_version, macos_target, *required,
+    musl_dir, musl_version, macos_target, aws_lc_version, *required,
 ) = sys.argv[1:]
 plan = {
     "target": target,
     "os": os_kind,
     "arch": arch,
     "llvm_version": llvm_version,
+    "aws_lc_version": aws_lc_version,
     "llvm_targets_to_build": llvm_targets,
     "musl_version": musl_version,
     "musl_triple": musl_triple or None,
@@ -178,6 +183,11 @@ verify_sdk() {
             return 1
         fi
     done
+    if ! grep -Fxq '#define OPENSSL_IS_AWSLC' "$SDK_DIR/include/openssl/base.h" ||
+        ! grep -Fxq "#define AWSLC_VERSION_NUMBER_STRING \"$AWS_LC_VERSION\"" "$SDK_DIR/include/openssl/base.h"; then
+        echo "error: SDK headers are missing pinned AWS-LC $AWS_LC_VERSION" >&2
+        return 1
+    fi
     local stray_shared
     stray_shared="$(find "$SDK_DIR" \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' \) -print -quit 2>/dev/null || true)"
     if [[ -n "$stray_shared" ]]; then
@@ -188,17 +198,12 @@ verify_sdk() {
         local artifact
         for artifact in sysroot/lib/crt1.o sysroot/lib/crti.o sysroot/lib/crtn.o \
             sysroot/lib/libc.a sysroot/lib/libcompiler_rt.a sysroot/lib/libz.a \
-            include/zlib.h include/zconf.h include/openssl/configuration.h; do
+            include/zlib.h include/zconf.h; do
             if [[ ! -f "$SDK_DIR/$artifact" ]]; then
                 echo "error: Linux SDK sysroot is missing $artifact" >&2
                 return 1
             fi
         done
-        if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_THREADS([[:space:]]|$)' \
-            "$SDK_DIR/include/openssl/configuration.h"; then
-            echo "error: static OpenSSL is missing OPENSSL_THREADS in configuration.h" >&2
-            return 1
-        fi
         local stray_musl_so
         stray_musl_so="$(find "$SDK_DIR/sysroot/lib" \( -name '*.so' -o -name '*.so.*' \) -print -quit 2>/dev/null || true)"
         if [[ -n "$stray_musl_so" ]]; then
@@ -261,7 +266,29 @@ fetch_tarball() {
         --connect-timeout 30 --max-time 900 --output "$destination" "$url"
 }
 
-if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && verify_sdk 2>/dev/null; then
+aws_lc_stamp() {
+    python3 - "$1" "$SDK_DIR" "$AWS_LC_VERSION" "$AWS_LC_URL" "$AWS_LC_SHA256" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+action, sdk_dir, version, url, sha256 = sys.argv[1:]
+stamp = Path(sdk_dir) / ".aws-lc-source.json"
+pin = {"aws_lc_version": version, "aws_lc_url": url, "aws_lc_sha256": sha256}
+if action == "check":
+    try:
+        cached_pin = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit(1)
+    sys.exit(cached_pin != pin)
+
+temporary = stamp.with_suffix(".tmp")
+temporary.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+temporary.replace(stamp)
+PY
+}
+
+if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && aws_lc_stamp check && verify_sdk 2>/dev/null; then
     echo "Restored verified static SDK from $SDK_DIR"
     python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
         --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" >/dev/null
@@ -273,10 +300,11 @@ rm -rf -- "$SDK_DIR"
 mkdir -p "$SDK_DIR/lib" "$SDK_DIR/include" "$SDK_DIR/share/licenses"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kova-static-llvm-build.XXXXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
+WORK="$(cd -- "$WORK" && pwd -P)"
 
 if [[ "$OS_KIND" == "linux" ]]; then
     mkdir -p "$MUSL_DIR"
-    echo "[1/5] Building static musl ${MUSL_VERSION} sysroot at ${MUSL_DIR}..."
+    echo "[1/6] Building static musl ${MUSL_VERSION} sysroot at ${MUSL_DIR}..."
     if fetch_tarball "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" "$WORK/musl.tar.gz"; then
         mkdir -p "$WORK/musl-src"
         tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
@@ -301,35 +329,16 @@ if [[ "$OS_KIND" == "linux" ]]; then
         cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
     fi
 
-    DEP_COMMON_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
-    DEP_LINK_FLAGS="${DEP_COMMON_LINK_FLAGS} -static"
+    DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="$DEP_CFLAGS"
 
-    echo "Building static threaded OpenSSL ${OPENSSL_VERSION} for ${MUSL_TRIPLE}..."
-    fetch_tarball "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" "$WORK/openssl.tar.gz"
-    printf '%s  %s\n' "$OPENSSL_SHA256" "$WORK/openssl.tar.gz" | sha256sum --check
-    mkdir -p "$WORK/openssl-src"
-    tar -xzf "$WORK/openssl.tar.gz" -C "$WORK/openssl-src" --strip-components=1
-    openssl_target="linux-x86_64"
-    if [[ "$ARCH" == "aarch64" ]]; then openssl_target="linux-aarch64"; fi
-    # Configure disables threads when LDFLAGS contains -static. no-shared
-    # already selects static archives, so keep the link-only flag separate.
-    (
-        cd "$WORK/openssl-src"
-        CC="$HOST_CC" AR="$HOST_AR" RANLIB="$HOST_RANLIB" \
-            CFLAGS="$DEP_CFLAGS" LDFLAGS="$DEP_COMMON_LINK_FLAGS" \
-            perl ./Configure "$openssl_target" --prefix="$SDK_DIR" --openssldir=/etc/ssl \
-                threads no-shared no-module no-dso no-tests no-apps
-        if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_THREADS([[:space:]]|$)' \
-            include/openssl/configuration.h; then
-            echo "error: static OpenSSL was configured without thread support" >&2
-            exit 1
-        fi
-        make -j"$JOBS" build_libs
-        cp -f libssl.a libcrypto.a "$SDK_DIR/lib/"
-        cp -rf include/openssl "$SDK_DIR/include/"
-        cp -f LICENSE.txt "$SDK_DIR/share/licenses/OpenSSL.txt"
+    AWS_LC_PLATFORM_ARGS=(
+        "-DCMAKE_C_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_CXX_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_ASM_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_SYSROOT=$MUSL_DIR"
+        "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
     )
 else
     export MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
@@ -337,9 +346,14 @@ else
     DEP_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET} -isysroot ${MACOS_SYSROOT} -O3 -fPIC"
     DEP_LINK_FLAGS=""
     DEP_CXXFLAGS="$DEP_CFLAGS"
+    AWS_LC_PLATFORM_ARGS=(
+        "-DCMAKE_OSX_ARCHITECTURES=arm64"
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_DEPLOYMENT_TARGET"
+        "-DCMAKE_OSX_SYSROOT=$MACOS_SYSROOT"
+    )
 fi
 
-echo "[2/5] Building static zlib ${ZLIB_VERSION} and zstd ${ZSTD_VERSION}..."
+echo "[2/6] Building static zlib ${ZLIB_VERSION} and zstd ${ZSTD_VERSION}..."
 fetch_tarball "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "$WORK/zlib.tar.gz"
 mkdir -p "$WORK/zlib-src"
 tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1
@@ -378,7 +392,7 @@ cmake -S "$WORK/zstd-src/build/cmake" -B "$WORK/zstd-build" -G Ninja \
 cmake --build "$WORK/zstd-build" -j "$JOBS"
 cmake --install "$WORK/zstd-build"
 
-echo "[3/5] Downloading llvm-project ${LLVM_VERSION} source..."
+echo "[3/6] Downloading llvm-project ${LLVM_VERSION} source..."
 mkdir -p "$WORK/llvm-src"
 if fetch_tarball "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz" "$WORK/llvm.tar.xz"; then
     tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm-src" --strip-components=1
@@ -388,7 +402,7 @@ fi
 cp -f "$WORK/llvm-src/llvm/LICENSE.TXT" "$SDK_DIR/share/licenses/LLVM.txt"
 
 if [[ "$OS_KIND" == "linux" ]]; then
-    echo "[4/5] Building static compiler-rt builtins + libunwind + libc++abi + libc++..."
+    echo "[4/6] Building static compiler-rt builtins + libunwind + libc++abi + libc++..."
     cmake -S "$WORK/llvm-src/compiler-rt/lib/builtins" -B "$WORK/builtins-build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_SYSTEM_NAME=Linux \
@@ -458,7 +472,7 @@ if [[ "$OS_KIND" == "linux" ]]; then
         "-DCMAKE_CXX_STANDARD_LIBRARIES=-Wl,--start-group ${SDK_DIR}/lib/libc++.a ${SDK_DIR}/lib/libc++abi.a ${SDK_DIR}/lib/libunwind.a -Wl,--end-group"
     )
 else
-    echo "[4/5] Building static libc++abi + libc++ for macOS ${MACOS_DEPLOYMENT_TARGET} arm64..."
+    echo "[4/6] Building static libc++abi + libc++ for macOS ${MACOS_DEPLOYMENT_TARGET} arm64..."
     cmake -S "$WORK/llvm-src/runtimes" -B "$WORK/cxx-build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -488,7 +502,43 @@ else
     )
 fi
 
-echo "[5/5] Building pruned static LLVM ${LLVM_VERSION} + LLD (${LLVM_TARGETS})..."
+echo "[5/6] Building static AWS-LC ${AWS_LC_VERSION}..."
+# AWS-LC builds libssl in C++. Use the SDK libc++ headers, including on musl.
+AWS_LC_SOURCE_MAP="-ffile-prefix-map=\"$WORK\"=."
+AWS_LC_CXX_FLAGS="$AWS_LC_SOURCE_MAP -nostdinc++ -isystem \"$SDK_DIR/include/c++/v1\""
+AWS_LC_CXX_FLAGS+=" -ffile-prefix-map=\"$SDK_DIR\"=. ${MUSL_TRIPLE:+-D_LIBCPP_HAS_MUSL_LIBC=1}"
+fetch_tarball "$AWS_LC_URL" "$WORK/aws-lc.tar.gz"
+if [[ "$OS_KIND" == "linux" ]]; then
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | sha256sum --check
+else
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | shasum -a 256 --check
+fi
+mkdir -p "$WORK/aws-lc-src"
+tar -xzf "$WORK/aws-lc.tar.gz" -C "$WORK/aws-lc-src" --strip-components=1
+cmake -S "$WORK/aws-lc-src" -B "$WORK/aws-lc-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="$HOST_CC" \
+    -DCMAKE_CXX_COMPILER="$HOST_CXX" \
+    -DCMAKE_ASM_COMPILER="$HOST_CC" \
+    -DCMAKE_AR="$HOST_AR" \
+    -DCMAKE_RANLIB="$HOST_RANLIB" \
+    -DCMAKE_C_FLAGS="$AWS_LC_SOURCE_MAP" \
+    -DCMAKE_CXX_FLAGS="$AWS_LC_CXX_FLAGS" \
+    "${AWS_LC_PLATFORM_ARGS[@]}" \
+    -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_TESTING=OFF \
+    -DBUILD_TOOL=OFF \
+    -DDISABLE_GO=ON \
+    -DDISABLE_PERL=ON \
+    -DOPENSSL_NO_ASM=OFF
+cmake --build "$WORK/aws-lc-build" -j "$JOBS"
+cmake --install "$WORK/aws-lc-build"
+cp -f "$WORK/aws-lc-src/LICENSE" "$SDK_DIR/share/licenses/AWS-LC.txt"
+
+echo "[6/6] Building pruned static LLVM ${LLVM_VERSION} + LLD (${LLVM_TARGETS})..."
 cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER="$HOST_CC" \
@@ -536,5 +586,6 @@ python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
     --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" --extra-prefix "$WORK"
 
 verify_sdk
+aws_lc_stamp write
 export_sdk_environment
 echo "Built and verified static LLVM ${LLVM_VERSION} + LLD SDK at $SDK_DIR"

@@ -4,7 +4,7 @@ Immutable, relocatable static LLVM SDKs for [`kova-pl/kova`](https://github.com/
 
 This repository builds and verifies four target SDKs: `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64`. It does not contain `native/llvm_bridge/llvm_bridge.cpp`; that remains in Kova.
 
-Each POSIX SDK is one directory and one `.tar.zst`: the Linux musl sysroot is nested at `sysroot/`, and OpenSSL, zlib, zstd, libc++, libc++abi, compiler-rt, LLVM, and LLD are installed under the same prefix. The Windows SDK nests vcpkg static packages at `vcpkg-installed/`.
+Each POSIX SDK is one directory and one `.tar.zst`. The Linux musl sysroot is nested at `sysroot/`. AWS-LC, zlib, zstd, libc++, libc++abi, compiler-rt, LLVM, and LLD are installed under the same prefix. The Windows SDK installs AWS-LC under its main prefix and nests vcpkg static packages at `vcpkg-installed/`.
 
 ## Contract
 
@@ -12,14 +12,16 @@ Each POSIX SDK is one directory and one `.tar.zst`: the Linux musl sysroot is ne
 
 - LLVM 23.1.6 and the Windows upstream archive SHA-256
 - musl 1.2.5
-- threaded OpenSSL 3.5.10 with its verified SHA-256
+- AWS-LC 5.16.0 with its tagged source URL and verified SHA-256
 - zlib 1.3.1 and zstd 1.5.6
 - macOS deployment target 13.0
 - the four supported target names
 
-The POSIX build targets are pruned to the host family plus WebAssembly. Linux builds use the static musl sysroot at `sysroot/`; macOS uses the platform SDK and deployment target 13.0. All LLVM/LLD libraries are static, and POSIX SDKs are rejected if any `.so`, `.so.*`, or `.dylib` is present.
+The POSIX build targets are pruned to the host family plus WebAssembly. Linux builds use the static musl sysroot at `sysroot/`. macOS uses the platform SDK and deployment target 13.0. All LLVM/LLD libraries are static. The packer rejects `.so`, `.so.*`, and `.dylib` files on POSIX and crypto DLLs on Windows.
 
-Linux OpenSSL is configured with `threads no-shared no-module no-dso no-tests no-apps`; the link-only `-static` flag is deliberately kept out of `LDFLAGS` during Configure so OpenSSL preserves thread support, then the SDK verifies `OPENSSL_THREADS` in `include/openssl/configuration.h`.
+All four SDKs ship threaded AWS-LC with OpenSSL-compatible headers under `include/openssl/` and its license at `share/licenses/AWS-LC.txt`. POSIX packages provide `lib/libssl.a` and `lib/libcrypto.a`. The Windows package uses the native MSVC names `lib/ssl.lib` and `lib/crypto.lib` and builds with the static CRT (`/MT`).
+
+The builders use AWS-LC's pre-generated assembly and runtime CPU dispatch for x86-64 AES-NI, AVX2, and SHA-NI and for ARMv8 crypto instructions. Windows requires NASM. The CMake build disables shared libraries, tests, and tools and uses the sources bundled in the release to build without Go or Perl. [AWS-LC build documentation](https://github.com/aws/aws-lc/blob/v5.16.0/BUILDING.md)
 
 ## Build
 
@@ -52,40 +54,41 @@ python3 scripts/relocate_and_pack.py sanitize \
 
 python3 scripts/relocate_and_pack.py pack --target linux-x86_64 \
   --sdk-dir "$RUNNER_TEMP/producer-sdk-linux-x86_64" --version-file toolchain.versions.json \
-  --tag llvm-23.1.6-sdk-v1 --output-dir dist
+  --require-aws-lc-stamp --tag llvm-23.1.6-sdk-v2 --output-dir dist
 ```
 
-The pack command writes `sdk-metadata.json` into the SDK, creates a deterministic sorted-member `kova-toolchain-<tag>-<target>.tar.zst`, and emits `<archive>.sha256` plus `<target>.manifest.json`.
+The pack command writes `sdk-metadata.json` into the SDK, creates a deterministic sorted-member `kova-toolchain-<tag>-<target>.tar.zst`, and emits `<archive>.sha256` plus `<target>.manifest.json`. SDK schema v2 records the AWS-LC version, source URL, and SHA-256 under `versions`.
+The builders record the verified source pin in `.aws-lc-source.json`. Packing checks the stamp whenever it is present, and release builds require it with `--require-aws-lc-stamp`.
 
 ```bash
 python3 scripts/relocate_and_pack.py merge-manifests \
-  --input-dir dist --tag llvm-23.1.6-sdk-v1 --output-dir release
+  --input-dir dist --tag llvm-23.1.6-sdk-v2 --output-dir release
 ```
 
-`merge-manifests` requires all four target manifests and writes `manifest.json` plus a sorted `SHA256SUMS` verifiable with `sha256sum -c`.
+`merge-manifests` requires all four target manifests to agree on the release tag and version contract. It writes `manifest.json` plus a sorted `SHA256SUMS` verifiable with `sha256sum -c`.
 
 ## Relocation proof
 
-The producer prefix must be deleted before verification. The verifier extracts into a consumer path containing spaces, audits leaked producer paths and shared libraries, checks Linux sysroot/OpenSSL static artifacts, validates macOS dynamic links, and builds and runs the real CMake consumer in `tests/relocation_smoke/`.
+The producer prefix must be deleted before verification. The verifier extracts into a consumer path containing spaces, checks for producer path leaks and shared libraries, verifies the AWS-LC version and archives on every target, and checks the Linux sysroot. It then builds, runs, and audits the CMake consumer in `tests/relocation_smoke/`.
 
 ```bash
 rm -rf "$RUNNER_TEMP/producer-sdk-linux-x86_64"
 python3 scripts/verify_relocation.py \
-  --archive dist/kova-toolchain-llvm-23.1.6-sdk-v1-linux-x86_64.tar.zst \
+  --archive dist/kova-toolchain-llvm-23.1.6-sdk-v2-linux-x86_64.tar.zst \
   --target linux-x86_64 \
   --producer-prefix "$RUNNER_TEMP/producer-sdk-linux-x86_64" \
   --work-dir "$RUNNER_TEMP/consumer"
 ```
 
-Linux consumers require no `INTERP` and no `NEEDED` entries; macOS consumers may only link `/usr/lib/libSystem.B.dylib`; Windows consumers must not depend on a dynamic MSVC runtime. The smoke consumer links `LLVMCore`, `LLVMSupport`, `lldCommon`, the target LLD driver, `lldWasm`, and static zlib/zstd.
+Linux consumers require no `INTERP` or `NEEDED` entries. macOS consumers may only link `/usr/lib/libSystem.B.dylib` dynamically. Windows consumers must run without a dynamic MSVC runtime or a crypto DLL. The smoke consumer links both AWS-LC archives, checks the linked version and a known SHA-256 digest, and creates a TLS context. It also links `LLVMCore`, `LLVMSupport`, the target and Wasm LLD drivers, and static zlib/zstd.
 
 ## CI and releases
 
-- `ci.yml` runs on pull requests and pushes to `main`: contract tests, POSIX plan validation, shell syntax, YAML lint, and relocation fixture tests.
-- `build-sdk.yml` runs for manual dispatch and tags matching `llvm-*`.
+- `ci.yml` runs contract tests, builder plan checks, shell syntax checks, and YAML lint on pull requests and pushes to `main`.
+- `build-sdk.yml` runs on pull requests that change the SDK build, on manual dispatch, and on `llvm-*-sdk-*` tags.
 - The four build targets use `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-2022`.
 - Each build packs into a producer prefix, deletes it, verifies the spaced consumer copy, and uploads per-target artifacts.
-- The publish job merges all four manifests, verifies `SHA256SUMS`, and creates a GitHub Release when triggered by a tag or `publish=true`.
+- The publish job merges all four manifests, verifies `SHA256SUMS`, and creates a GitHub Release on a release tag push or a manual run with `publish=true`.
 
 ## Repository boundary
 

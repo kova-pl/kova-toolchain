@@ -9,9 +9,38 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "relocate_and_pack.py"
+VERSIONS_PATH = ROOT / "toolchain.versions.json"
+VERSIONS = json.loads(VERSIONS_PATH.read_text(encoding="utf-8"))
+TAG = "llvm-23.1.6-sdk-v2"
+INVALID_CONTRACT_FIELDS = (
+    ("aws_lc_version", None), ("aws_lc_version", ""),
+    ("aws_lc_url", None), ("aws_lc_url", ""),
+    ("aws_lc_sha256", None), ("aws_lc_sha256", ""), ("aws_lc_sha256", "g" * 64),
+    ("sdk_schema_version", None), ("sdk_schema_version", 1), ("sdk_schema_version", 2.0),
+)
 
 
 class RelocateAndPackTests(unittest.TestCase):
+    def write_aws_lc_stamp(self, sdk):
+        (sdk / ".aws-lc-source.json").write_text(
+            json.dumps({key: VERSIONS[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
+            encoding="utf-8",
+        )
+
+    def write_aws_lc_fixture(self, sdk, target):
+        archives = ("crypto.lib", "ssl.lib") if target == "windows-x86_64" else ("libcrypto.a", "libssl.a")
+        files = {f"lib/{name}": b"!<arch>\n" for name in archives}
+        files.update({f"include/openssl/{header}.h": b"" for header in ("service_indicator", "sha", "ssl")})
+        files["include/openssl/base.h"] = (
+            f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{VERSIONS["aws_lc_version"]}"\n'
+        ).encode()
+        files["share/licenses/AWS-LC.txt"] = b"license fixture"
+        for relative, contents in files.items():
+            path = sdk / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        return files.keys()
+
     def run_tool(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(TOOL), *args],
@@ -69,25 +98,24 @@ class RelocateAndPackTests(unittest.TestCase):
 
     def test_pack_and_merge_manifests_are_deterministic_and_verifiable(self):
         with tempfile.TemporaryDirectory() as tmp:
-            versions = ROOT / "toolchain.versions.json"
             source = Path(tmp) / "source"
             output = Path(tmp) / "output"
             merge_output = Path(tmp) / "merged"
-            for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
+            for target in VERSIONS["targets"]:
                 sdk = source / target
                 required_by_target = {
                     "linux-x86_64": [
                         "lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
                         "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
                         "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-                        "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+                        "lib/libz.a", "lib/libzstd.a",
                         "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
                     ],
                     "linux-aarch64": [
                         "lib/libLLVMCore.a", "lib/libLLVMAArch64CodeGen.a", "lib/libLLVMWebAssemblyCodeGen.a",
                         "lib/liblldELF.a", "lib/liblldCommon.a", "lib/liblldWasm.a",
                         "lib/libc++.a", "lib/libc++abi.a", "lib/libunwind.a",
-                        "lib/libz.a", "lib/libzstd.a", "lib/libssl.a", "lib/libcrypto.a",
+                        "lib/libz.a", "lib/libzstd.a",
                         "sysroot/lib/crt1.o", "sysroot/lib/libc.a",
                     ],
                     "macos-arm64": [
@@ -106,17 +134,19 @@ class RelocateAndPackTests(unittest.TestCase):
                 for rel in ["lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake", *required_by_target[target]]:
                     (sdk / rel).parent.mkdir(parents=True, exist_ok=True)
                     (sdk / rel).write_text("set(LLVM_VERSION 23.1.6)\n", encoding="utf-8")
+                aws_lc_files = self.write_aws_lc_fixture(sdk, target)
+                self.write_aws_lc_stamp(sdk)
                 (sdk / "sysroot").mkdir(exist_ok=True)
                 (sdk / "vcpkg-installed").mkdir(exist_ok=True)
                 res = self.run_tool(
                     "pack", "--target", target, "--sdk-dir", str(sdk),
-                    "--version-file", str(versions), "--tag", "llvm-23.1.6-sdk-v1",
-                    "--output-dir", str(output),
+                    "--version-file", str(VERSIONS_PATH), "--tag", TAG,
+                    "--output-dir", str(output), "--require-aws-lc-stamp",
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 manifest = json.loads((output / f"{target}.manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(manifest["target"], target)
-                self.assertEqual(manifest["metadata"]["tag"], "llvm-23.1.6-sdk-v1")
+                self.assertEqual(manifest["metadata"]["tag"], TAG)
                 self.assertEqual(
                     manifest["metadata"]["sysroot_relative_path"],
                     "sysroot" if target.startswith("linux-") else None,
@@ -125,7 +155,9 @@ class RelocateAndPackTests(unittest.TestCase):
                     manifest["metadata"]["vcpkg_relative_path"],
                     "vcpkg-installed" if target == "windows-x86_64" else None,
                 )
-                self.assertEqual(manifest["metadata"]["schema_version"], 1)
+                self.assertEqual(manifest["metadata"]["schema_version"], 2)
+                self.assertEqual(manifest["metadata"]["versions"], VERSIONS)
+                self.assertLessEqual(aws_lc_files, set(manifest["metadata"]["required_artifacts"]))
                 archive = output / manifest["archive"]
                 self.assertTrue(archive.exists())
                 self.assertEqual(manifest["bytes"], archive.stat().st_size)
@@ -134,25 +166,26 @@ class RelocateAndPackTests(unittest.TestCase):
                 )
 
             repeated = Path(tmp) / "repeated"
-            for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
+            for target in VERSIONS["targets"]:
                 sdk = source / target
                 res = self.run_tool(
                     "pack", "--target", target, "--sdk-dir", str(sdk),
-                    "--version-file", str(versions), "--tag", "llvm-23.1.6-sdk-v1",
+                    "--version-file", str(VERSIONS_PATH), "--tag", TAG,
                     "--output-dir", str(repeated),
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-            for target in json.loads(versions.read_text(encoding="utf-8"))["targets"]:
+            for target in VERSIONS["targets"]:
                 first = json.loads((output / f"{target}.manifest.json").read_text(encoding="utf-8"))
                 second = json.loads((repeated / f"{target}.manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(first["sha256"], second["sha256"])
 
             merge = self.run_tool(
                 "merge-manifests", "--input-dir", str(output),
-                "--tag", "llvm-23.1.6-sdk-v1", "--output-dir", str(merge_output),
+                "--tag", TAG, "--output-dir", str(merge_output),
             )
             self.assertEqual(merge.returncode, 0, merge.stderr)
             merged = json.loads((merge_output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged["schema_version"], 2)
             self.assertEqual(len(merged["targets"]), 4)
             sums = (merge_output / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(sums), 4)
@@ -163,15 +196,128 @@ class RelocateAndPackTests(unittest.TestCase):
                 self.assertTrue(archive.exists())
                 self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
 
+            stale = output / "windows-x86_64.manifest.json"
+            manifest = json.loads(stale.read_text(encoding="utf-8"))
+            manifest["versions"]["aws_lc_version"] = "0.0.0"
+            stale.write_text(json.dumps(manifest), encoding="utf-8")
+            rejected = self.run_tool(
+                "merge-manifests", "--input-dir", str(output),
+                "--tag", TAG, "--output-dir", str(merge_output),
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("manifest version contract mismatch", rejected.stderr)
+
     def test_merge_rejects_missing_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "merged"
             res = self.run_tool(
                 "merge-manifests", "--input-dir", tmp,
-                "--tag", "llvm-23.1.6-sdk-v1", "--output-dir", str(output),
+                "--tag", TAG, "--output-dir", str(output),
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
+
+    def test_merge_rejects_invalid_aws_lc_provenance_and_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "merged"
+            for key, value in (*INVALID_CONTRACT_FIELDS, ("schema_version", "2")):
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if key in versions:
+                        if value is None:
+                            del versions[key]
+                        else:
+                            versions[key] = value
+                    metadata_schema = value if key == "schema_version" else versions.get("sdk_schema_version")
+                    for target in VERSIONS["targets"]:
+                        manifest = {
+                            "target": target, "tag": TAG, "versions": versions,
+                            "archive": f"{target}.tar.zst", "sha256": "0" * 64,
+                            "metadata": {"tag": TAG, "schema_version": metadata_schema, "versions": versions},
+                        }
+                        (root / f"{target}.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    res = self.run_tool(
+                        "merge-manifests", "--input-dir", str(root), "--tag", TAG, "--output-dir", str(output),
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if "schema_version" in key else key, res.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_pack_rejects_invalid_aws_lc_provenance_and_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            output = root / "out"
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            versions_file = root / "versions.json"
+            for key, value in INVALID_CONTRACT_FIELDS:
+                with self.subTest(key=key, value=value):
+                    versions = VERSIONS.copy()
+                    if value is None:
+                        del versions[key]
+                    else:
+                        versions[key] = value
+                    versions_file.write_text(json.dumps(versions), encoding="utf-8")
+                    res = self.run_tool(
+                        "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                        "--version-file", str(versions_file), "--tag", TAG, "--output-dir", str(output),
+                        "--required-artifact", "lib/libcrypto.a",
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("SDK schema version" if key == "sdk_schema_version" else key, res.stderr)
+                    self.assertFalse((sdk / "sdk-metadata.json").exists())
+                    self.assertFalse(output.exists())
+
+    def test_pack_checks_aws_lc_source_stamp_against_requested_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            versions_file = root / "versions.json"
+            versions_file.write_text(json.dumps(VERSIONS | {"aws_lc_sha256": "0" * 64}), encoding="utf-8")
+            command = [
+                "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                "--version-file", str(versions_file), "--tag", TAG, "--output-dir", str(root / "out"),
+                "--required-artifact", "lib/libcrypto.a",
+            ]
+            missing = self.run_tool(*command, "--require-aws-lc-stamp")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing AWS-LC source stamp", missing.stderr)
+
+            self.write_aws_lc_stamp(sdk)
+            mismatched = self.run_tool(*command)
+            self.assertNotEqual(mismatched.returncode, 0)
+            self.assertIn("AWS-LC source stamp does not match the version contract: aws_lc_sha256", mismatched.stderr)
+            self.assertFalse((root / "out").exists())
+
+    def test_pack_enforces_aws_lc_even_with_custom_required_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            command = (
+                "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                "--version-file", str(VERSIONS_PATH), "--tag", TAG,
+                "--output-dir", str(root / "dist"), "--required-artifact", "lib/libssl.a",
+            )
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            crypto = sdk / "lib/libcrypto.a"
+            crypto.unlink()
+            missing = self.run_tool(*command)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("lib/libcrypto.a", missing.stderr)
+
+            crypto.write_bytes(b"dynamic")
+            invalid = self.run_tool(*command)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("AWS-LC library is not a static archive", invalid.stderr)
+
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            (sdk / "lib/libcrypto.dylib").write_bytes(b"shared")
+            shared = self.run_tool(*command)
+            self.assertNotEqual(shared.returncode, 0)
+            self.assertIn("forbidden shared libraries", shared.stderr)
+            self.assertFalse((root / "dist").exists())
 
     def test_sanitize_detects_windows_path_variants(self):
         variants = (
@@ -267,7 +413,6 @@ class RelocateAndPackTests(unittest.TestCase):
         self.assertIn("output directory must not be inside", res.stderr)
 
     def pack_windows_fixture(self, root: Path, zlib_names: tuple[str, ...], **library_names: tuple[str, ...]):
-        versions = ROOT / "toolchain.versions.json"
         sdk = root / "sdk"
         required = [
             "lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake",
@@ -278,6 +423,7 @@ class RelocateAndPackTests(unittest.TestCase):
             path = sdk / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fixture\n", encoding="utf-8")
+        self.write_aws_lc_fixture(sdk, "windows-x86_64")
         names = {
             "zlib": zlib_names,
             "zstd": library_names.get("zstd", ("zstd.lib",)),
@@ -291,7 +437,7 @@ class RelocateAndPackTests(unittest.TestCase):
         output = root / "dist"
         result = self.run_tool(
             "pack", "--target", "windows-x86_64", "--sdk-dir", str(sdk),
-            "--version-file", str(versions), "--tag", "test",
+            "--version-file", str(VERSIONS_PATH), "--tag", "test",
             "--output-dir", str(output),
         )
         return sdk, output, result

@@ -22,12 +22,19 @@ jobs:
       - name: Install validator
         run: python3 -m pip install --disable-pip-version-check pyyaml
       - name: Contract tests
-        run: python3 -B -m unittest discover -s tests -v
+        run: |
+          python3 -B -m unittest discover -s tests -v >"$RUNNER_TEMP/tests.log" 2>&1 || {
+            tail -n 80 "$RUNNER_TEMP/tests.log"
+            exit 1
+          }
       - name: POSIX plan
         run: |
           bash scripts/build_posix_sdk.sh --target linux-x86_64 --print-plan > /tmp/linux-x86_64.json
           bash scripts/build_posix_sdk.sh --target linux-aarch64 --print-plan > /tmp/linux-aarch64.json
           bash scripts/build_posix_sdk.sh --target macos-arm64 --print-plan > /tmp/macos-arm64.json
+      - name: Windows plan
+        shell: pwsh
+        run: ./scripts/build_windows_sdk.ps1 -PrintPlan > "$env:RUNNER_TEMP/windows-x86_64.json"
       - name: Shell syntax
         run: bash -n scripts/build_posix_sdk.sh
       - name: YAML lint
@@ -40,5 +47,3 @@ jobs:
                   yaml.safe_load(stream)
               print(f'valid: {path}')
           PY
-      - name: Relocation sanitizer fixtures
-        run: python3 -B -m unittest tests.test_relocate_and_pack tests.test_verify_relocation -v
