@@ -29,6 +29,7 @@ $version = [string]$contract.llvm_version
 $sha256 = [string]$contract.llvm_windows_sha256
 $asset = [string]$contract.llvm_windows_asset
 $awsLcVersion = [string]$contract.aws_lc_version
+$awsLcStamp = Join-Path $SdkDir '.aws-lc-source.json'
 $zlibVersion = [string]$contract.zlib_version
 $zstdVersion = [string]$contract.zstd_version
 $vcpkgInstalled = Join-Path $SdkDir 'vcpkg-installed'
@@ -206,6 +207,9 @@ $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
 & $vcpkg install --classic zlib:x64-windows-static zstd:x64-windows-static libxml2:x64-windows-static "--x-install-root=$vcpkgInstalled"
 
 Write-Host "[4/5] Building static AWS-LC $awsLcVersion"
+if (Test-Path -LiteralPath $awsLcStamp) {
+    Remove-Item -LiteralPath $awsLcStamp -Force
+}
 $nasm = Get-Command nasm -CommandType Application -ErrorAction Stop | Select-Object -First 1
 $work = (New-TemporaryFile).FullName
 Remove-Item -LiteralPath $work -Force
@@ -239,6 +243,13 @@ try {
 
 Write-Host "[5/5] Verifying static SDK contract"
 Test-Sdk -Root $SdkDir
+$stampTemp = "$awsLcStamp.tmp"
+[ordered]@{
+    aws_lc_version = $awsLcVersion
+    aws_lc_url = $contract.aws_lc_url
+    aws_lc_sha256 = $contract.aws_lc_sha256
+} | ConvertTo-Json | Set-Content -LiteralPath $stampTemp -Encoding utf8
+[System.IO.File]::Move($stampTemp, $awsLcStamp)
 
 $llvmRoot = $SdkDir -replace '\\', '/'
 if ($env:GITHUB_ENV) {

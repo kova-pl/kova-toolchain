@@ -16,6 +16,8 @@ from pathlib import Path
 
 TEXT_SUFFIXES = {".cmake", ".pc", ".json", ".h", ".hpp", ".hh", ".inc", ".c", ".cc", ".cpp", ".txt", ".py", ".sh", ".ps1"}
 TEXT_NAMES = {"LICENSE", "NOTICE", "COPYING", "README"}
+AWS_LC_SOURCE_STAMP = ".aws-lc-source.json"
+AWS_LC_PIN_FIELDS = ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")
 
 
 def fail(message: str) -> None:
@@ -281,6 +283,18 @@ def require_aws_lc(root: Path, target: str, versions: dict) -> None:
                 fail(f"AWS-LC library is not a static archive: {path}")
 
 
+def check_aws_lc_source_stamp(root: Path, versions: dict, required: bool) -> None:
+    stamp = root / AWS_LC_SOURCE_STAMP
+    if not stamp.exists() and not stamp.is_symlink():
+        if required:
+            fail(f"SDK is missing AWS-LC source stamp: {stamp.name}")
+        return
+    pin = load_json(stamp)
+    for field in AWS_LC_PIN_FIELDS:
+        if field not in pin or pin[field] != versions.get(field):
+            fail(f"AWS-LC source stamp does not match the version contract: {field}")
+
+
 def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False) -> None:
     import subprocess
 
@@ -373,6 +387,7 @@ def pack(args: argparse.Namespace, required: list[str] | None = None) -> None:
     require_static_layout(root, target)
     require_artifacts(root, required)
     require_aws_lc(root, target, versions)
+    check_aws_lc_source_stamp(root, versions, args.require_aws_lc_stamp)
     required = sorted(set(required + aws_lc_artifacts(target)))
     metadata = metadata_for(target, args.tag, versions, root, required)
     write_json(root / "sdk-metadata.json", metadata)
@@ -450,6 +465,7 @@ def parser() -> argparse.ArgumentParser:
     pack_parser.add_argument("--tag", required=True)
     pack_parser.add_argument("--output-dir", required=True)
     pack_parser.add_argument("--required-artifact", action="append", default=[])
+    pack_parser.add_argument("--require-aws-lc-stamp", action="store_true")
     pack_parser.set_defaults(func=lambda a: pack(a, a.required_artifact or None))
 
     merge_parser = commands.add_parser("merge-manifests")

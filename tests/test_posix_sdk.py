@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -100,6 +102,50 @@ class PosixSdkContractTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_dylib.returncode, 0)
             self.assertIn("forbidden shared library", bad_dylib.stderr)
+
+    def test_cache_rebuilds_when_aws_lc_source_digest_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk with spaces"
+            scripts = root / "scripts"
+            scripts.mkdir()
+            build = scripts / BUILD.name
+            shutil.copyfile(BUILD, build)
+            shutil.copyfile(BUILD.with_name("relocate_and_pack.py"), scripts / "relocate_and_pack.py")
+            versions_file = root / "toolchain.versions.json"
+            versions_file.write_text(json.dumps(VERSIONS), encoding="utf-8")
+
+            # Stop at the first macOS build step if the cached SDK is rejected.
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name, body in (("uname", "echo Darwin"), ("xcrun", "echo 'rebuild started' >&2\nexit 23")):
+                command = bin_dir / name
+                command.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                command.chmod(0o755)
+            env = os.environ | {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                "CC": "bash", "CXX": "bash", "GITHUB_ENV": "", "GITHUB_PATH": "",
+            }
+            plan = json.loads(self.run_build("--target", "macos-arm64", "--print-plan").stdout)
+            for relative in plan["required_artifacts"]:
+                path = sdk / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"!<arch>\n")
+            self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
+            (sdk / ".aws-lc-source.json").write_text(
+                json.dumps({key: VERSIONS[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
+                encoding="utf-8",
+            )
+            command = ["bash", str(build), "--target", "macos-arm64", "--sdk-dir", str(sdk)]
+            cached = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(cached.returncode, 0, cached.stderr)
+            self.assertIn("Restored verified static SDK", cached.stdout)
+
+            versions_file.write_text(json.dumps(VERSIONS | {"aws_lc_sha256": "0" * 64}), encoding="utf-8")
+            stale = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(stale.returncode, 23, stale.stderr)
+            self.assertIn("rebuild started", stale.stderr)
+            self.assertFalse((sdk / ".aws-lc-source.json").exists())
 
     def test_aws_lc_cmake_uses_static_archives_and_target_assembly(self):
         script = BUILD.read_text(encoding="utf-8")

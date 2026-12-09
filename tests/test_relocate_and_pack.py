@@ -15,6 +15,12 @@ TAG = "llvm-23.1.6-sdk-v2"
 
 
 class RelocateAndPackTests(unittest.TestCase):
+    def write_aws_lc_stamp(self, sdk):
+        (sdk / ".aws-lc-source.json").write_text(
+            json.dumps({key: VERSIONS[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
+            encoding="utf-8",
+        )
+
     def write_aws_lc_fixture(self, sdk, target):
         archives = ("crypto.lib", "ssl.lib") if target == "windows-x86_64" else ("libcrypto.a", "libssl.a")
         files = {f"lib/{name}": b"!<arch>\n" for name in archives}
@@ -123,12 +129,13 @@ class RelocateAndPackTests(unittest.TestCase):
                     (sdk / rel).parent.mkdir(parents=True, exist_ok=True)
                     (sdk / rel).write_text("set(LLVM_VERSION 23.1.6)\n", encoding="utf-8")
                 aws_lc_files = self.write_aws_lc_fixture(sdk, target)
+                self.write_aws_lc_stamp(sdk)
                 (sdk / "sysroot").mkdir(exist_ok=True)
                 (sdk / "vcpkg-installed").mkdir(exist_ok=True)
                 res = self.run_tool(
                     "pack", "--target", target, "--sdk-dir", str(sdk),
                     "--version-file", str(VERSIONS_PATH), "--tag", TAG,
-                    "--output-dir", str(output),
+                    "--output-dir", str(output), "--require-aws-lc-stamp",
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 manifest = json.loads((output / f"{target}.manifest.json").read_text(encoding="utf-8"))
@@ -203,6 +210,28 @@ class RelocateAndPackTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("missing target manifests", res.stderr)
+
+    def test_pack_checks_aws_lc_source_stamp_against_requested_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            self.write_aws_lc_fixture(sdk, "macos-arm64")
+            versions_file = root / "versions.json"
+            versions_file.write_text(json.dumps(VERSIONS | {"aws_lc_sha256": "0" * 64}), encoding="utf-8")
+            command = [
+                "pack", "--target", "macos-arm64", "--sdk-dir", str(sdk),
+                "--version-file", str(versions_file), "--tag", TAG, "--output-dir", str(root / "out"),
+                "--required-artifact", "lib/libcrypto.a",
+            ]
+            missing = self.run_tool(*command, "--require-aws-lc-stamp")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing AWS-LC source stamp", missing.stderr)
+
+            self.write_aws_lc_stamp(sdk)
+            mismatched = self.run_tool(*command)
+            self.assertNotEqual(mismatched.returncode, 0)
+            self.assertIn("AWS-LC source stamp does not match the version contract: aws_lc_sha256", mismatched.stderr)
+            self.assertFalse((root / "out").exists())
 
     def test_pack_enforces_aws_lc_even_with_custom_required_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:

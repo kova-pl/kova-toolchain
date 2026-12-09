@@ -105,6 +105,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --sdk-dir "$RUNNER_TEMP/producer-sdk-${{ matrix.target }}" \
             --version-file toolchain.versions.json \
+            --require-aws-lc-stamp \
             --tag "$RELEASE_TAG" --output-dir "$RUNNER_TEMP/dist" >>"$RUNNER_TEMP/pack.log" 2>&1
       - name: Delete producer and prove relocation
         run: |
@@ -156,7 +157,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/relocate_and_pack.py sanitize --sdk-dir $producer --producer-prefix $producer --extra-prefix $env:RUNNER_TEMP *> "$env:RUNNER_TEMP/pack.log"
           python scripts/relocate_and_pack.py pack --target windows-x86_64 --sdk-dir $producer `
-            --version-file toolchain.versions.json --tag "$env:RELEASE_TAG" --output-dir "$env:RUNNER_TEMP/dist" *>> "$env:RUNNER_TEMP/pack.log"
+            --version-file toolchain.versions.json --require-aws-lc-stamp `
+            --tag "$env:RELEASE_TAG" --output-dir "$env:RUNNER_TEMP/dist" *>> "$env:RUNNER_TEMP/pack.log"
       - name: Delete producer and prove relocation
         shell: pwsh
         run: |

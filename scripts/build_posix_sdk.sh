@@ -266,7 +266,29 @@ fetch_tarball() {
         --connect-timeout 30 --max-time 900 --output "$destination" "$url"
 }
 
-if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && verify_sdk 2>/dev/null; then
+aws_lc_stamp() {
+    python3 - "$1" "$SDK_DIR" "$AWS_LC_VERSION" "$AWS_LC_URL" "$AWS_LC_SHA256" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+action, sdk_dir, version, url, sha256 = sys.argv[1:]
+stamp = Path(sdk_dir) / ".aws-lc-source.json"
+pin = {"aws_lc_version": version, "aws_lc_url": url, "aws_lc_sha256": sha256}
+if action == "check":
+    try:
+        cached_pin = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit(1)
+    sys.exit(cached_pin != pin)
+
+temporary = stamp.with_suffix(".tmp")
+temporary.write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+temporary.replace(stamp)
+PY
+}
+
+if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && aws_lc_stamp check && verify_sdk 2>/dev/null; then
     echo "Restored verified static SDK from $SDK_DIR"
     python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
         --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" >/dev/null
@@ -564,5 +586,6 @@ python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
     --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" --extra-prefix "$WORK"
 
 verify_sdk
+aws_lc_stamp write
 export_sdk_environment
 echo "Built and verified static LLVM ${LLVM_VERSION} + LLD SDK at $SDK_DIR"

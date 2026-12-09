@@ -54,10 +54,11 @@ python3 scripts/relocate_and_pack.py sanitize \
 
 python3 scripts/relocate_and_pack.py pack --target linux-x86_64 \
   --sdk-dir "$RUNNER_TEMP/producer-sdk-linux-x86_64" --version-file toolchain.versions.json \
-  --tag llvm-23.1.6-sdk-v2 --output-dir dist
+  --require-aws-lc-stamp --tag llvm-23.1.6-sdk-v2 --output-dir dist
 ```
 
 The pack command writes `sdk-metadata.json` into the SDK, creates a deterministic sorted-member `kova-toolchain-<tag>-<target>.tar.zst`, and emits `<archive>.sha256` plus `<target>.manifest.json`. SDK schema v2 records the AWS-LC version, source URL, and SHA-256 under `versions`.
+The builders record the verified source pin in `.aws-lc-source.json`. Packing checks the stamp whenever it is present, and release builds require it with `--require-aws-lc-stamp`.
 
 ```bash
 python3 scripts/relocate_and_pack.py merge-manifests \
