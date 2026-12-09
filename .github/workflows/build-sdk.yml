@@ -65,7 +65,7 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd \
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make xz-utils zstd \
             clang-23 lld-23 llvm-23 libclang-rt-23-dev
           printf 'CC=clang-23\nCXX=clang++-23\n' >> "$GITHUB_ENV"
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
@@ -125,11 +125,18 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Install NASM for AWS-LC assembly
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          }
       - name: Build producer SDK
         shell: pwsh
         run: |
-          ./scripts/build_windows_sdk.ps1 -SdkDir "$env:RUNNER_TEMP/producer-sdk-windows-x86_64" 2>&1 |
-            Tee-Object -FilePath "$env:RUNNER_TEMP/build.log"
+          ./scripts/build_windows_sdk.ps1 -SdkDir "$env:RUNNER_TEMP/producer-sdk-windows-x86_64" *> "$env:RUNNER_TEMP/build.log"
       - name: Sanitize and pack
         shell: pwsh
         run: |

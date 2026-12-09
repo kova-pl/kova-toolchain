@@ -95,8 +95,9 @@ PY
 
 LLVM_VERSION="$(json_value llvm_version)"
 MUSL_VERSION="$(json_value musl_version)"
-OPENSSL_VERSION="$(json_value openssl_version)"
-OPENSSL_SHA256="$(json_value openssl_sha256)"
+AWS_LC_VERSION="$(json_value aws_lc_version)"
+AWS_LC_URL="$(json_value aws_lc_url)"
+AWS_LC_SHA256="$(json_value aws_lc_sha256)"
 ZLIB_VERSION="$(json_value zlib_version)"
 ZSTD_VERSION="$(json_value zstd_version)"
 MACOS_DEPLOYMENT_TARGET="$(json_value macos_deployment_target)"
@@ -121,14 +122,17 @@ REQUIRED_ARCHIVES=(
     "lib/libc++abi.a"
     "lib/libz.a"
     "lib/libzstd.a"
+    "lib/libssl.a"
+    "lib/libcrypto.a"
+    "include/openssl/base.h"
+    "include/openssl/service_indicator.h"
+    "include/openssl/sha.h"
+    "include/openssl/ssl.h"
+    "share/licenses/AWS-LC.txt"
 )
 if [[ "$OS_KIND" == "linux" ]]; then
     REQUIRED_ARCHIVES+=(
         "lib/libunwind.a"
-        "lib/libssl.a"
-        "lib/libcrypto.a"
-        "include/openssl/configuration.h"
-        "share/licenses/OpenSSL.txt"
         "sysroot/lib/crt1.o"
         "sysroot/lib/libc.a"
     )
@@ -137,19 +141,20 @@ fi
 if [[ "$PRINT_PLAN" -eq 1 ]]; then
     python3 - "$TARGET" "$OS_KIND" "$ARCH" "$LLVM_VERSION" "$LLVM_TARGETS" \
         "$MUSL_TRIPLE" "$SDK_DIR" "$MUSL_DIR" "$MUSL_VERSION" \
-        "$MACOS_DEPLOYMENT_TARGET" "${REQUIRED_ARCHIVES[@]}" <<'PY'
+        "$MACOS_DEPLOYMENT_TARGET" "$AWS_LC_VERSION" "${REQUIRED_ARCHIVES[@]}" <<'PY'
 import json
 import sys
 
 (
     target, os_kind, arch, llvm_version, llvm_targets, musl_triple, sdk_dir,
-    musl_dir, musl_version, macos_target, *required,
+    musl_dir, musl_version, macos_target, aws_lc_version, *required,
 ) = sys.argv[1:]
 plan = {
     "target": target,
     "os": os_kind,
     "arch": arch,
     "llvm_version": llvm_version,
+    "aws_lc_version": aws_lc_version,
     "llvm_targets_to_build": llvm_targets,
     "musl_version": musl_version,
     "musl_triple": musl_triple or None,
@@ -178,6 +183,11 @@ verify_sdk() {
             return 1
         fi
     done
+    if ! grep -Fxq '#define OPENSSL_IS_AWSLC' "$SDK_DIR/include/openssl/base.h" ||
+        ! grep -Fxq "#define AWSLC_VERSION_NUMBER_STRING \"$AWS_LC_VERSION\"" "$SDK_DIR/include/openssl/base.h"; then
+        echo "error: SDK headers are missing pinned AWS-LC $AWS_LC_VERSION" >&2
+        return 1
+    fi
     local stray_shared
     stray_shared="$(find "$SDK_DIR" \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' \) -print -quit 2>/dev/null || true)"
     if [[ -n "$stray_shared" ]]; then
@@ -188,17 +198,12 @@ verify_sdk() {
         local artifact
         for artifact in sysroot/lib/crt1.o sysroot/lib/crti.o sysroot/lib/crtn.o \
             sysroot/lib/libc.a sysroot/lib/libcompiler_rt.a sysroot/lib/libz.a \
-            include/zlib.h include/zconf.h include/openssl/configuration.h; do
+            include/zlib.h include/zconf.h; do
             if [[ ! -f "$SDK_DIR/$artifact" ]]; then
                 echo "error: Linux SDK sysroot is missing $artifact" >&2
                 return 1
             fi
         done
-        if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_THREADS([[:space:]]|$)' \
-            "$SDK_DIR/include/openssl/configuration.h"; then
-            echo "error: static OpenSSL is missing OPENSSL_THREADS in configuration.h" >&2
-            return 1
-        fi
         local stray_musl_so
         stray_musl_so="$(find "$SDK_DIR/sysroot/lib" \( -name '*.so' -o -name '*.so.*' \) -print -quit 2>/dev/null || true)"
         if [[ -n "$stray_musl_so" ]]; then
@@ -273,6 +278,7 @@ rm -rf -- "$SDK_DIR"
 mkdir -p "$SDK_DIR/lib" "$SDK_DIR/include" "$SDK_DIR/share/licenses"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kova-static-llvm-build.XXXXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
+WORK="$(cd -- "$WORK" && pwd -P)"
 
 if [[ "$OS_KIND" == "linux" ]]; then
     mkdir -p "$MUSL_DIR"
@@ -301,35 +307,16 @@ if [[ "$OS_KIND" == "linux" ]]; then
         cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
     fi
 
-    DEP_COMMON_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
-    DEP_LINK_FLAGS="${DEP_COMMON_LINK_FLAGS} -static"
+    DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="$DEP_CFLAGS"
 
-    echo "Building static threaded OpenSSL ${OPENSSL_VERSION} for ${MUSL_TRIPLE}..."
-    fetch_tarball "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" "$WORK/openssl.tar.gz"
-    printf '%s  %s\n' "$OPENSSL_SHA256" "$WORK/openssl.tar.gz" | sha256sum --check
-    mkdir -p "$WORK/openssl-src"
-    tar -xzf "$WORK/openssl.tar.gz" -C "$WORK/openssl-src" --strip-components=1
-    openssl_target="linux-x86_64"
-    if [[ "$ARCH" == "aarch64" ]]; then openssl_target="linux-aarch64"; fi
-    # Configure disables threads when LDFLAGS contains -static. no-shared
-    # already selects static archives, so keep the link-only flag separate.
-    (
-        cd "$WORK/openssl-src"
-        CC="$HOST_CC" AR="$HOST_AR" RANLIB="$HOST_RANLIB" \
-            CFLAGS="$DEP_CFLAGS" LDFLAGS="$DEP_COMMON_LINK_FLAGS" \
-            perl ./Configure "$openssl_target" --prefix="$SDK_DIR" --openssldir=/etc/ssl \
-                threads no-shared no-module no-dso no-tests no-apps
-        if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_THREADS([[:space:]]|$)' \
-            include/openssl/configuration.h; then
-            echo "error: static OpenSSL was configured without thread support" >&2
-            exit 1
-        fi
-        make -j"$JOBS" build_libs
-        cp -f libssl.a libcrypto.a "$SDK_DIR/lib/"
-        cp -rf include/openssl "$SDK_DIR/include/"
-        cp -f LICENSE.txt "$SDK_DIR/share/licenses/OpenSSL.txt"
+    AWS_LC_PLATFORM_ARGS=(
+        "-DCMAKE_C_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_CXX_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_ASM_COMPILER_TARGET=$MUSL_TRIPLE"
+        "-DCMAKE_SYSROOT=$MUSL_DIR"
+        "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
     )
 else
     export MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
@@ -337,9 +324,45 @@ else
     DEP_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET} -isysroot ${MACOS_SYSROOT} -O3 -fPIC"
     DEP_LINK_FLAGS=""
     DEP_CXXFLAGS="$DEP_CFLAGS"
+    AWS_LC_PLATFORM_ARGS=(
+        "-DCMAKE_OSX_ARCHITECTURES=arm64"
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_DEPLOYMENT_TARGET"
+        "-DCMAKE_OSX_SYSROOT=$MACOS_SYSROOT"
+    )
 fi
 
-echo "[2/5] Building static zlib ${ZLIB_VERSION} and zstd ${ZSTD_VERSION}..."
+echo "[2/5] Building static AWS-LC ${AWS_LC_VERSION}, zlib ${ZLIB_VERSION}, and zstd ${ZSTD_VERSION}..."
+fetch_tarball "$AWS_LC_URL" "$WORK/aws-lc.tar.gz"
+if [[ "$OS_KIND" == "linux" ]]; then
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | sha256sum --check
+else
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | shasum -a 256 --check
+fi
+mkdir -p "$WORK/aws-lc-src"
+tar -xzf "$WORK/aws-lc.tar.gz" -C "$WORK/aws-lc-src" --strip-components=1
+cmake -S "$WORK/aws-lc-src" -B "$WORK/aws-lc-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="$HOST_CC" \
+    -DCMAKE_CXX_COMPILER="$HOST_CXX" \
+    -DCMAKE_ASM_COMPILER="$HOST_CC" \
+    -DCMAKE_AR="$HOST_AR" \
+    -DCMAKE_RANLIB="$HOST_RANLIB" \
+    -DCMAKE_C_FLAGS="-ffile-prefix-map=\"$WORK\"=." \
+    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=\"$WORK\"=." \
+    "${AWS_LC_PLATFORM_ARGS[@]}" \
+    -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_TESTING=OFF \
+    -DBUILD_TOOL=OFF \
+    -DDISABLE_GO=ON \
+    -DDISABLE_PERL=ON \
+    -DOPENSSL_NO_ASM=OFF
+cmake --build "$WORK/aws-lc-build" -j "$JOBS"
+cmake --install "$WORK/aws-lc-build"
+cp -f "$WORK/aws-lc-src/LICENSE" "$SDK_DIR/share/licenses/AWS-LC.txt"
+
 fetch_tarball "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "$WORK/zlib.tar.gz"
 mkdir -p "$WORK/zlib-src"
 tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1

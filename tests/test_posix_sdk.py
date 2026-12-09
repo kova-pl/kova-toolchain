@@ -1,5 +1,4 @@
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "scripts" / "build_posix_sdk.sh"
+VERSIONS = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))
 
 
 class PosixSdkContractTests(unittest.TestCase):
@@ -35,6 +35,18 @@ class PosixSdkContractTests(unittest.TestCase):
                 self.assertEqual(plan["macos_deployment_target"], macos_min)
                 self.assertFalse(plan["shared_libs_allowed"])
                 self.assertEqual(plan["sysroot_relative_path"], "sysroot" if os_kind == "linux" else None)
+                self.assertEqual(plan["aws_lc_version"], VERSIONS["aws_lc_version"])
+                for path in (
+                    "lib/libcrypto.a", "lib/libssl.a", "include/openssl/base.h",
+                    "include/openssl/ssl.h", "share/licenses/AWS-LC.txt",
+                ):
+                    self.assertIn(path, plan["required_artifacts"])
+
+    def write_aws_lc_header(self, sdk: Path, version: str):
+        (sdk / "include/openssl/base.h").write_text(
+            f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{version}"\n',
+            encoding="utf-8",
+        )
 
     def test_verify_only_accepts_nested_static_layout_and_rejects_shared_libs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -46,9 +58,7 @@ class PosixSdkContractTests(unittest.TestCase):
                 path.write_bytes(b"!<arch>\n")
             (sdk / "include/zlib.h").write_text("#define ZLIB_VERSION \"1.3.1\"\n", encoding="utf-8")
             (sdk / "include/zconf.h").write_text("#define ZCONF_H\n", encoding="utf-8")
-            (sdk / "include/openssl/configuration.h").write_text(
-                "# define OPENSSL_THREADS\n", encoding="utf-8"
-            )
+            self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
             for relative in (
                 "sysroot/lib/crt1.o", "sysroot/lib/crti.o", "sysroot/lib/crtn.o",
                 "sysroot/lib/libc.a", "sysroot/lib/libcompiler_rt.a", "sysroot/lib/libz.a",
@@ -62,7 +72,7 @@ class PosixSdkContractTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
-            stray = sdk / "lib/libzstd.so.1"
+            stray = sdk / "lib/libcrypto.so.1"
             stray.write_bytes(b"shared")
             bad = self.run_build(
                 "--target", "linux-x86_64", "--sdk-dir", str(sdk), "--verify-only"
@@ -76,7 +86,14 @@ class PosixSdkContractTests(unittest.TestCase):
                 path = sdk / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"!<arch>\n")
-            stray_dylib = sdk / "lib/libLLVM.dylib"
+            self.write_aws_lc_header(sdk, "0.0.0")
+            wrong_version = self.run_build(
+                "--target", "macos-arm64", "--sdk-dir", str(sdk), "--verify-only"
+            )
+            self.assertNotEqual(wrong_version.returncode, 0)
+            self.assertIn("missing pinned AWS-LC", wrong_version.stderr)
+            self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
+            stray_dylib = sdk / "lib/libssl.dylib"
             stray_dylib.write_bytes(b"shared")
             bad_dylib = self.run_build(
                 "--target", "macos-arm64", "--sdk-dir", str(sdk), "--verify-only"
@@ -84,32 +101,18 @@ class PosixSdkContractTests(unittest.TestCase):
             self.assertNotEqual(bad_dylib.returncode, 0)
             self.assertIn("forbidden shared library", bad_dylib.stderr)
 
-    def test_openssl_configure_separates_static_link_flags_and_checks_threads(self):
+    def test_aws_lc_cmake_uses_static_archives_and_target_assembly(self):
         script = BUILD.read_text(encoding="utf-8")
-        common = re.search(r'^[ \t]*DEP_COMMON_LINK_FLAGS="([^"]*)"$', script, re.MULTILINE)
-        self.assertIsNotNone(common)
-        self.assertIn("-fuse-ld=lld", common.group(1))
-        self.assertIn("--rtlib=compiler-rt", common.group(1))
-        self.assertIn("--unwindlib=none", common.group(1))
-        self.assertNotIn("-static", common.group(1))
-
-        link = re.search(r'^[ \t]*DEP_LINK_FLAGS="([^"]*)"$', script, re.MULTILINE)
-        self.assertIsNotNone(link)
-        self.assertIn("${DEP_COMMON_LINK_FLAGS}", link.group(1))
-        self.assertIn("-static", link.group(1))
-
-        configure = re.search(
-            r'CFLAGS="\$DEP_CFLAGS" LDFLAGS="\$DEP_COMMON_LINK_FLAGS" \\\n'
-            r'\s*perl \./Configure "\$openssl_target".*?no-apps',
-            script,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(configure)
-        self.assertNotIn("-static", configure.group(0))
-        for arg in ("threads", "no-shared", "no-module", "no-dso", "no-tests", "no-apps"):
-            self.assertIn(arg, configure.group(0))
-        self.assertIn("OPENSSL_THREADS", script)
-        self.assertIn("without thread support", script)
+        aws_lc = script[script.index('fetch_tarball "$AWS_LC_URL"'):script.index('cmake --install "$WORK/aws-lc-build"')]
+        for arg in (
+            "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DBUILD_TOOL=OFF",
+            "-DDISABLE_GO=ON", "-DDISABLE_PERL=ON", "-DOPENSSL_NO_ASM=OFF",
+            "-DCMAKE_INSTALL_LIBDIR=lib", '"${AWS_LC_PLATFORM_ARGS[@]}"',
+        ):
+            self.assertIn(arg, aws_lc)
+        self.assertIn("-DCMAKE_ASM_COMPILER_TARGET=$MUSL_TRIPLE", script)
+        self.assertIn("-DCMAKE_SYSROOT=$MUSL_DIR", script)
+        self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", script)
 
     def test_build_script_reads_contract_and_uses_nested_sysroot(self):
         script = BUILD.read_text(encoding="utf-8")
