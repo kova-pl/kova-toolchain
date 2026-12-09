@@ -91,6 +91,9 @@ Linux consumers require no `INTERP` and no `NEEDED` entries; macOS consumers may
 
 This repository does not build `native/llvm_bridge/llvm_bridge.cpp`. It only produces immutable, relocatable static LLVM + LLD and platform dependency SDKs. That bridge and its Kova-specific link behavior remain in `kova-pl/kova`.
 
-## License
+## Governance & Licensing
 
-Apache-2.0 OR MIT. Third-party toolchains retain their upstream licenses.
+Original Kova code and documentation are available under [Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT) at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE).
+See the [governance](https://github.com/kova-pl/.github/blob/main/GOVERNANCE.md), [contribution guide](https://github.com/kova-pl/.github/blob/main/CONTRIBUTING.md), [AI policy](https://github.com/kova-pl/.github/blob/main/AI_POLICY.md), and [trademark and brand artwork policy](https://github.com/kova-pl/.github/blob/main/TRADEMARK.md).
+
+Third-party toolchains retain their upstream licenses.
