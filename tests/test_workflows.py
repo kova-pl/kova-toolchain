@@ -1,4 +1,5 @@
 import json
+import re
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -7,6 +8,14 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tag_selected(tag, patterns):
+    included = [pattern for pattern in patterns if not pattern.startswith("!")]
+    excluded = [pattern[1:] for pattern in patterns if pattern.startswith("!")]
+    return any(fnmatchcase(tag, pattern) for pattern in included) and not any(
+        fnmatchcase(tag, pattern) for pattern in excluded
+    )
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -26,7 +35,9 @@ class WorkflowContractTests(unittest.TestCase):
         data = self.load("build-sdk.yml")
         jobs = data["jobs"]
         self.assertIn("workflow_dispatch", data[True])
-        self.assertEqual(data[True]["push"]["tags"], ["llvm-*-sdk-*"])
+        self.assertEqual(data[True]["push"]["tags"], ["llvm-*-sdk-*", "!llvm-*-host-tools-*"])
+        self.assertEqual(jobs["build-posix"]["needs"], "validate")
+        self.assertEqual(jobs["build-windows"]["needs"], "validate")
         matrix = jobs["build-posix"]["strategy"]["matrix"]["include"]
         self.assertEqual(
             {item["target"] for item in matrix},
@@ -39,14 +50,51 @@ class WorkflowContractTests(unittest.TestCase):
     def test_release_tags_route_to_the_corresponding_workflow(self):
         host = self.load("build-host-tools.yml")[True]["push"]["tags"]
         sdk = self.load("build-sdk.yml")[True]["push"]["tags"]
-        self.assertEqual(host, ["llvm-*-host-tools-*"])
-        for tag, selected in (
-            ("llvm-23.1.6-host-tools-v1", host),
-            ("llvm-23.1.6-sdk-v1", sdk),
-            ("llvm-23.1.6", []),
+        self.assertEqual(host, ["llvm-*-host-tools-*", "!llvm-*-sdk-*"])
+        for tag, expected in (
+            ("llvm-23.1.6-host-tools-v1", {"host-tools"}),
+            ("llvm-23.1.6-sdk-v1", {"sdk"}),
+            ("llvm-23.1.6-host-tools-sdk-v1", set()),
+            ("llvm-23.1.6-sdk-host-tools-v1", set()),
+            ("llvm-23.1.6", set()),
         ):
             with self.subTest(tag=tag):
-                self.assertEqual([pattern for pattern in host + sdk if fnmatchcase(tag, pattern)], selected)
+                selected = {
+                    workflow
+                    for workflow, patterns in (("host-tools", host), ("sdk", sdk))
+                    if tag_selected(tag, patterns)
+                }
+                self.assertEqual(selected, expected)
+
+    def tag_validation_pattern(self, workflow):
+        data = self.load(workflow)
+        for job in data["jobs"].values():
+            for step in job.get("steps", []):
+                if step.get("name") != "Validate release tag":
+                    continue
+                match = re.search(r"=~ (\S+) \]\]", step["run"])
+                self.assertIsNotNone(match)
+                return match.group(1)
+        self.fail(f"{workflow} has no release tag validation step")
+
+    def test_manual_release_tags_are_strictly_mutually_exclusive(self):
+        sdk_pattern = self.tag_validation_pattern("build-sdk.yml")
+        host_pattern = self.tag_validation_pattern("build-host-tools.yml")
+        self.assertEqual(sdk_pattern, r"^llvm-[0-9]+(\.[0-9]+)*-sdk-v[0-9]+$")
+        self.assertEqual(host_pattern, r"^llvm-[0-9]+(\.[0-9]+)*-host-tools-v[0-9]+$")
+        self.assertEqual(self.load("build-host-tools.yml")["jobs"]["build"]["needs"], "validate")
+
+        for tag, sdk_valid, host_valid in (
+            ("llvm-23.1.6-sdk-v1", True, False),
+            ("llvm-23.1.6-host-tools-v1", False, True),
+            ("llvm-23.1.6-host-tools-sdk-v1", False, False),
+            ("llvm-23.1.6-sdk-host-tools-v1", False, False),
+            ("llvm-23.1.6", False, False),
+        ):
+            with self.subTest(tag=tag):
+                self.assertEqual(re.fullmatch(sdk_pattern, tag) is not None, sdk_valid)
+                self.assertEqual(re.fullmatch(host_pattern, tag) is not None, host_valid)
+                self.assertFalse(sdk_valid and host_valid)
 
     def test_host_tools_builds_all_pins_on_ubuntu_and_verifies_before_publishing(self):
         data = self.load("build-host-tools.yml")
