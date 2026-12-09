@@ -125,6 +125,17 @@ class WorkflowContractTests(unittest.TestCase):
         commands = "\n".join(step.get("run", "") for step in publish["steps"])
         self.assertLess(commands.index("pack_host_tools.py merge-manifests"), commands.index("sha256sum -c SHA256SUMS"))
         self.assertLess(commands.index("sha256sum -c SHA256SUMS"), commands.index('gh release create "$RELEASE_TAG"'))
+        self.assertIn('gh api "$tag_ref" --jq', commands)
+        self.assertLess(commands.index('gh api "$tag_ref"'), commands.index('gh release create'))
+        self.assertIn('repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG', commands)
+        self.assertIn('repos/$GITHUB_REPOSITORY/git/tags/$tag_commit"', commands)
+        self.assertIn(
+            'if [ "$tag_commit" != "$GITHUB_SHA" ]; then',
+            commands,
+        )
+        self.assertIn('while [ "$object_type" = tag ]; do', commands)
+        self.assertIn('if [ "$object_type" != commit ]; then', commands)
+        self.assertIn('--target "$GITHUB_SHA"', commands)
 
     def test_workflow_contract_text(self):
         text = (ROOT / ".github" / "workflows" / "build-sdk.yml").read_text(encoding="utf-8")

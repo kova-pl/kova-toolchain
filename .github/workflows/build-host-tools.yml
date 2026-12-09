@@ -97,5 +97,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          tag_ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"
+          if tag_object="$(gh api "$tag_ref" --jq '"\(.object.type) \(.object.sha)"' 2>/tmp/tag-lookup.log)"; then
+            read -r object_type tag_commit <<< "$tag_object"
+            while [ "$object_type" = tag ]; do
+              tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_commit" \
+                --jq '"\(.object.type) \(.object.sha)"')"
+              read -r object_type tag_commit <<< "$tag_object"
+            done
+            if [ "$object_type" != commit ]; then
+              printf 'error: tag %s exists but points to a %s, not a commit\n' \
+                "$RELEASE_TAG" "$object_type" >&2
+              exit 1
+            fi
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              printf 'error: tag %s already exists at %s, not at checked-out commit %s\n' \
+                "$RELEASE_TAG" "$tag_commit" "$GITHUB_SHA" >&2
+              exit 1
+            fi
+          elif ! grep -q 'HTTP 404' /tmp/tag-lookup.log; then
+            cat /tmp/tag-lookup.log >&2
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" dist/*.tar.zst dist/*.tar.zst.sha256 dist/manifest.json dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Kova Clang host tools $RELEASE_TAG" --generate-notes
