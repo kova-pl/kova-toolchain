@@ -238,7 +238,7 @@ def require_artifacts(root: Path, required: list[str]) -> None:
         fail("SDK is missing required artifacts:\n" + "\n".join(missing))
 
 
-def deterministic_tar(root: Path, archive: Path) -> None:
+def deterministic_tar(root: Path, archive: Path, *, preserve_modes: bool = False) -> None:
     import subprocess
 
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -256,16 +256,14 @@ def deterministic_tar(root: Path, archive: Path) -> None:
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
                 info.mtime = 0
-                if path.is_symlink():
-                    info.mode = 0o777
-                else:
-                    info.mode = 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644
-                if path.is_file():
+                if not preserve_modes:
+                    if path.is_symlink():
+                        info.mode = 0o777
+                    else:
+                        info.mode = 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644
+                if info.isfile():
                     with path.open("rb") as stream:
                         tar.addfile(info, stream)
-                elif path.is_symlink():
-                    info.type = tarfile.SYMTYPE
-                    tar.addfile(info)
                 else:
                     tar.addfile(info)
         with archive.open("wb") as output:

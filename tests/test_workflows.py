@@ -1,10 +1,21 @@
+import json
+import re
 import unittest
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tag_selected(tag, patterns):
+    included = [pattern for pattern in patterns if not pattern.startswith("!")]
+    excluded = [pattern[1:] for pattern in patterns if pattern.startswith("!")]
+    return any(fnmatchcase(tag, pattern) for pattern in included) and not any(
+        fnmatchcase(tag, pattern) for pattern in excluded
+    )
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -24,7 +35,9 @@ class WorkflowContractTests(unittest.TestCase):
         data = self.load("build-sdk.yml")
         jobs = data["jobs"]
         self.assertIn("workflow_dispatch", data[True])
-        self.assertEqual(data[True]["push"]["tags"], ["llvm-*"])
+        self.assertEqual(data[True]["push"]["tags"], ["llvm-*-sdk-*", "!llvm-*-host-tools-*"])
+        self.assertEqual(jobs["build-posix"]["needs"], "validate")
+        self.assertEqual(jobs["build-windows"]["needs"], "validate")
         matrix = jobs["build-posix"]["strategy"]["matrix"]["include"]
         self.assertEqual(
             {item["target"] for item in matrix},
@@ -33,6 +46,96 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(jobs["build-windows"]["runs-on"], "windows-2022")
         self.assertEqual(set(jobs["publish"]["needs"]), {"build-posix", "build-windows"})
         self.assertIn("inputs.publish", str(jobs["publish"]["if"]))
+
+    def test_release_tags_route_to_the_corresponding_workflow(self):
+        host = self.load("build-host-tools.yml")[True]["push"]["tags"]
+        sdk = self.load("build-sdk.yml")[True]["push"]["tags"]
+        self.assertEqual(host, ["llvm-*-host-tools-*", "!llvm-*-sdk-*"])
+        for tag, expected in (
+            ("llvm-23.1.6-host-tools-v1", {"host-tools"}),
+            ("llvm-23.1.6-sdk-v1", {"sdk"}),
+            ("llvm-23.1.6-host-tools-sdk-v1", set()),
+            ("llvm-23.1.6-sdk-host-tools-v1", set()),
+            ("llvm-23.1.6", set()),
+        ):
+            with self.subTest(tag=tag):
+                selected = {
+                    workflow
+                    for workflow, patterns in (("host-tools", host), ("sdk", sdk))
+                    if tag_selected(tag, patterns)
+                }
+                self.assertEqual(selected, expected)
+
+    def tag_validation_pattern(self, workflow):
+        data = self.load(workflow)
+        for job in data["jobs"].values():
+            for step in job.get("steps", []):
+                if step.get("name") != "Validate release tag":
+                    continue
+                match = re.search(r"=~ (\S+) \]\]", step["run"])
+                self.assertIsNotNone(match)
+                return match.group(1)
+        self.fail(f"{workflow} has no release tag validation step")
+
+    def test_manual_release_tags_are_strictly_mutually_exclusive(self):
+        sdk_pattern = self.tag_validation_pattern("build-sdk.yml")
+        host_pattern = self.tag_validation_pattern("build-host-tools.yml")
+        self.assertEqual(sdk_pattern, r"^llvm-[0-9]+(\.[0-9]+)*-sdk-v[0-9]+$")
+        self.assertEqual(host_pattern, r"^llvm-[0-9]+(\.[0-9]+)*-host-tools-v[0-9]+$")
+        self.assertEqual(self.load("build-host-tools.yml")["jobs"]["build"]["needs"], "validate")
+
+        for tag, sdk_valid, host_valid in (
+            ("llvm-23.1.6-sdk-v1", True, False),
+            ("llvm-23.1.6-host-tools-v1", False, True),
+            ("llvm-23.1.6-host-tools-sdk-v1", False, False),
+            ("llvm-23.1.6-sdk-host-tools-v1", False, False),
+            ("llvm-23.1.6", False, False),
+        ):
+            with self.subTest(tag=tag):
+                self.assertEqual(re.fullmatch(sdk_pattern, tag) is not None, sdk_valid)
+                self.assertEqual(re.fullmatch(host_pattern, tag) is not None, host_valid)
+                self.assertFalse(sdk_valid and host_valid)
+
+    def test_host_tools_builds_all_pins_on_ubuntu_and_verifies_before_publishing(self):
+        data = self.load("build-host-tools.yml")
+        inputs = data[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["tag"]["type"], "string")
+        self.assertTrue(inputs["tag"]["required"])
+        self.assertEqual(inputs["publish"]["type"], "boolean")
+        self.assertIs(inputs["publish"]["default"], False)
+
+        jobs = data["jobs"]
+        self.assertEqual(data["permissions"]["contents"], "read")
+        self.assertEqual(jobs["build"]["runs-on"], "ubuntu-24.04")
+        targets = jobs["build"]["strategy"]["matrix"]["target"]
+        self.assertCountEqual(targets, ["linux-x86_64", "linux-aarch64", "macos-arm64"])
+        pins = json.loads((ROOT / "toolchain.versions.json").read_text(encoding="utf-8"))["host_tools"]
+        self.assertCountEqual(targets, pins)
+        build_steps = jobs["build"]["steps"]
+        self.assertTrue(any("pack_host_tools.py pack" in step.get("run", "") for step in build_steps))
+        upload = next(step for step in build_steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        for suffix in (".tar.zst", ".tar.zst.sha256", ".manifest.json"):
+            self.assertTrue(any(path.endswith(suffix) for path in upload["with"]["path"].splitlines()))
+
+        publish = jobs["publish"]
+        self.assertEqual(publish["needs"], "build")
+        self.assertEqual(publish["if"], "github.event_name == 'push' || inputs.publish")
+        self.assertEqual(publish["permissions"]["contents"], "write")
+        commands = "\n".join(step.get("run", "") for step in publish["steps"])
+        self.assertLess(commands.index("pack_host_tools.py merge-manifests"), commands.index("sha256sum -c SHA256SUMS"))
+        self.assertLess(commands.index("sha256sum -c SHA256SUMS"), commands.index('gh release create "$RELEASE_TAG"'))
+        self.assertIn('gh api "$tag_ref" --jq', commands)
+        self.assertLess(commands.index('gh api "$tag_ref"'), commands.index('gh release create'))
+        self.assertIn('repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG', commands)
+        self.assertIn('repos/$GITHUB_REPOSITORY/git/tags/$tag_commit"', commands)
+        self.assertIn(
+            'if [ "$tag_commit" != "$GITHUB_SHA" ]; then',
+            commands,
+        )
+        self.assertIn('while [ "$object_type" = tag ]; do', commands)
+        self.assertIn('if [ "$object_type" != commit ]; then', commands)
+        self.assertIn('--target "$GITHUB_SHA"', commands)
 
     def test_workflow_contract_text(self):
         text = (ROOT / ".github" / "workflows" / "build-sdk.yml").read_text(encoding="utf-8")
