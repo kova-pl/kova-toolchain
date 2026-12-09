@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -118,6 +119,33 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"])
         self.assertEqual(groups["zstd"]["accepted"], ["zstd.lib", "zstd_static.lib"])
         self.assertEqual(groups["libxml2"]["accepted"], ["libxml2.lib", "libxml2s.lib"])
+
+    def test_relative_sdk_paths_use_powershell_location(self):
+        powershell = self.powershell()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            location = root / "work dir"
+            location.mkdir()
+            env = os.environ | {
+                "KOVA_TEST_BUILD": str(BUILD), "RUNNER_TEMP": "runner temp", "VCPKG_INSTALLATION_ROOT": "",
+            }
+            for sdk_arg, relative in (
+                ("-SdkDir 'sdk with spaces'", Path("sdk with spaces")),
+                ("", Path("runner temp/kova-toolchain-sdk-windows-x86_64")),
+            ):
+                with self.subTest(sdk_arg=sdk_arg):
+                    result = subprocess.run(
+                        [
+                            powershell, "-NoProfile", "-Command",
+                            "Set-Location -LiteralPath 'work dir' -ErrorAction Stop\n"
+                            f"& $env:KOVA_TEST_BUILD -PrintPlan {sdk_arg}",
+                        ],
+                        cwd=root, env=env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    plan = json.loads(result.stdout)
+                    self.assertEqual(Path(plan["sdk_dir"]), location / relative)
+                    self.assertEqual(Path(plan["vcpkg_installed"]), location / relative / "vcpkg-installed")
 
     def test_verify_only_rejects_missing_aws_lc_archive_and_crypto_dll(self):
         with tempfile.TemporaryDirectory() as tmp:

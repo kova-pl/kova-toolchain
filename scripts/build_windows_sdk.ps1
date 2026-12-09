@@ -23,7 +23,7 @@ if (-not $SdkDir) {
     }
     $SdkDir = Join-Path $base 'kova-toolchain-sdk-windows-x86_64'
 }
-$SdkDir = [System.IO.Path]::GetFullPath($SdkDir)
+$SdkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SdkDir)
 $target = 'windows-x86_64'
 $version = [string]$contract.llvm_version
 $sha256 = [string]$contract.llvm_windows_sha256
@@ -33,9 +33,11 @@ $awsLcStamp = Join-Path $SdkDir '.aws-lc-source.json'
 $zlibVersion = [string]$contract.zlib_version
 $zstdVersion = [string]$contract.zstd_version
 $vcpkgInstalled = Join-Path $SdkDir 'vcpkg-installed'
+$vcpkgRoot = $null
 $vcpkgToolchain = $null
 if ($env:VCPKG_INSTALLATION_ROOT) {
-    $vcpkgToolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT 'scripts/buildsystems/vcpkg.cmake'
+    $vcpkgRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:VCPKG_INSTALLATION_ROOT)
+    $vcpkgToolchain = Join-Path $vcpkgRoot 'scripts/buildsystems/vcpkg.cmake'
 }
 
 $requiredArtifacts = @(
@@ -200,10 +202,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $SdkDir 'lib/cmake/llvm/LLVMConfig.c
 }
 
 Write-Host "[3/5] Installing static vcpkg dependencies"
-if (-not $env:VCPKG_INSTALLATION_ROOT) {
+if (-not $vcpkgRoot) {
     throw 'VCPKG_INSTALLATION_ROOT is required to build the Windows SDK.'
 }
-$vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+$vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
 & $vcpkg install --classic zlib:x64-windows-static zstd:x64-windows-static libxml2:x64-windows-static "--x-install-root=$vcpkgInstalled"
 
 Write-Host "[4/5] Building static AWS-LC $awsLcVersion"
