@@ -282,7 +282,7 @@ WORK="$(cd -- "$WORK" && pwd -P)"
 
 if [[ "$OS_KIND" == "linux" ]]; then
     mkdir -p "$MUSL_DIR"
-    echo "[1/5] Building static musl ${MUSL_VERSION} sysroot at ${MUSL_DIR}..."
+    echo "[1/6] Building static musl ${MUSL_VERSION} sysroot at ${MUSL_DIR}..."
     if fetch_tarball "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" "$WORK/musl.tar.gz"; then
         mkdir -p "$WORK/musl-src"
         tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
@@ -331,38 +331,7 @@ else
     )
 fi
 
-echo "[2/5] Building static AWS-LC ${AWS_LC_VERSION}, zlib ${ZLIB_VERSION}, and zstd ${ZSTD_VERSION}..."
-fetch_tarball "$AWS_LC_URL" "$WORK/aws-lc.tar.gz"
-if [[ "$OS_KIND" == "linux" ]]; then
-    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | sha256sum --check
-else
-    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | shasum -a 256 --check
-fi
-mkdir -p "$WORK/aws-lc-src"
-tar -xzf "$WORK/aws-lc.tar.gz" -C "$WORK/aws-lc-src" --strip-components=1
-cmake -S "$WORK/aws-lc-src" -B "$WORK/aws-lc-build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER="$HOST_CC" \
-    -DCMAKE_CXX_COMPILER="$HOST_CXX" \
-    -DCMAKE_ASM_COMPILER="$HOST_CC" \
-    -DCMAKE_AR="$HOST_AR" \
-    -DCMAKE_RANLIB="$HOST_RANLIB" \
-    -DCMAKE_C_FLAGS="-ffile-prefix-map=\"$WORK\"=." \
-    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=\"$WORK\"=." \
-    "${AWS_LC_PLATFORM_ARGS[@]}" \
-    -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
-    -DCMAKE_INSTALL_LIBDIR=lib \
-    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DBUILD_TESTING=OFF \
-    -DBUILD_TOOL=OFF \
-    -DDISABLE_GO=ON \
-    -DDISABLE_PERL=ON \
-    -DOPENSSL_NO_ASM=OFF
-cmake --build "$WORK/aws-lc-build" -j "$JOBS"
-cmake --install "$WORK/aws-lc-build"
-cp -f "$WORK/aws-lc-src/LICENSE" "$SDK_DIR/share/licenses/AWS-LC.txt"
-
+echo "[2/6] Building static zlib ${ZLIB_VERSION} and zstd ${ZSTD_VERSION}..."
 fetch_tarball "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "$WORK/zlib.tar.gz"
 mkdir -p "$WORK/zlib-src"
 tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1
@@ -401,7 +370,7 @@ cmake -S "$WORK/zstd-src/build/cmake" -B "$WORK/zstd-build" -G Ninja \
 cmake --build "$WORK/zstd-build" -j "$JOBS"
 cmake --install "$WORK/zstd-build"
 
-echo "[3/5] Downloading llvm-project ${LLVM_VERSION} source..."
+echo "[3/6] Downloading llvm-project ${LLVM_VERSION} source..."
 mkdir -p "$WORK/llvm-src"
 if fetch_tarball "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz" "$WORK/llvm.tar.xz"; then
     tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm-src" --strip-components=1
@@ -411,7 +380,7 @@ fi
 cp -f "$WORK/llvm-src/llvm/LICENSE.TXT" "$SDK_DIR/share/licenses/LLVM.txt"
 
 if [[ "$OS_KIND" == "linux" ]]; then
-    echo "[4/5] Building static compiler-rt builtins + libunwind + libc++abi + libc++..."
+    echo "[4/6] Building static compiler-rt builtins + libunwind + libc++abi + libc++..."
     cmake -S "$WORK/llvm-src/compiler-rt/lib/builtins" -B "$WORK/builtins-build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_SYSTEM_NAME=Linux \
@@ -481,7 +450,7 @@ if [[ "$OS_KIND" == "linux" ]]; then
         "-DCMAKE_CXX_STANDARD_LIBRARIES=-Wl,--start-group ${SDK_DIR}/lib/libc++.a ${SDK_DIR}/lib/libc++abi.a ${SDK_DIR}/lib/libunwind.a -Wl,--end-group"
     )
 else
-    echo "[4/5] Building static libc++abi + libc++ for macOS ${MACOS_DEPLOYMENT_TARGET} arm64..."
+    echo "[4/6] Building static libc++abi + libc++ for macOS ${MACOS_DEPLOYMENT_TARGET} arm64..."
     cmake -S "$WORK/llvm-src/runtimes" -B "$WORK/cxx-build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -511,7 +480,43 @@ else
     )
 fi
 
-echo "[5/5] Building pruned static LLVM ${LLVM_VERSION} + LLD (${LLVM_TARGETS})..."
+echo "[5/6] Building static AWS-LC ${AWS_LC_VERSION}..."
+# AWS-LC builds libssl in C++. Use the SDK libc++ headers, including on musl.
+AWS_LC_SOURCE_MAP="-ffile-prefix-map=\"$WORK\"=."
+AWS_LC_CXX_FLAGS="$AWS_LC_SOURCE_MAP -nostdinc++ -isystem \"$SDK_DIR/include/c++/v1\""
+AWS_LC_CXX_FLAGS+=" -ffile-prefix-map=\"$SDK_DIR\"=. ${MUSL_TRIPLE:+-D_LIBCPP_HAS_MUSL_LIBC=1}"
+fetch_tarball "$AWS_LC_URL" "$WORK/aws-lc.tar.gz"
+if [[ "$OS_KIND" == "linux" ]]; then
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | sha256sum --check
+else
+    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | shasum -a 256 --check
+fi
+mkdir -p "$WORK/aws-lc-src"
+tar -xzf "$WORK/aws-lc.tar.gz" -C "$WORK/aws-lc-src" --strip-components=1
+cmake -S "$WORK/aws-lc-src" -B "$WORK/aws-lc-build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="$HOST_CC" \
+    -DCMAKE_CXX_COMPILER="$HOST_CXX" \
+    -DCMAKE_ASM_COMPILER="$HOST_CC" \
+    -DCMAKE_AR="$HOST_AR" \
+    -DCMAKE_RANLIB="$HOST_RANLIB" \
+    -DCMAKE_C_FLAGS="$AWS_LC_SOURCE_MAP" \
+    -DCMAKE_CXX_FLAGS="$AWS_LC_CXX_FLAGS" \
+    "${AWS_LC_PLATFORM_ARGS[@]}" \
+    -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_TESTING=OFF \
+    -DBUILD_TOOL=OFF \
+    -DDISABLE_GO=ON \
+    -DDISABLE_PERL=ON \
+    -DOPENSSL_NO_ASM=OFF
+cmake --build "$WORK/aws-lc-build" -j "$JOBS"
+cmake --install "$WORK/aws-lc-build"
+cp -f "$WORK/aws-lc-src/LICENSE" "$SDK_DIR/share/licenses/AWS-LC.txt"
+
+echo "[6/6] Building pruned static LLVM ${LLVM_VERSION} + LLD (${LLVM_TARGETS})..."
 cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER="$HOST_CC" \

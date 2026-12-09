@@ -113,6 +113,10 @@ class PosixSdkContractTests(unittest.TestCase):
         self.assertIn("-DCMAKE_ASM_COMPILER_TARGET=$MUSL_TRIPLE", script)
         self.assertIn("-DCMAKE_SYSROOT=$MUSL_DIR", script)
         self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", script)
+        build_start = script.index('echo "[5/6] Building static AWS-LC')
+        self.assertLess(script.rindex('cmake --install "$WORK/cxx-build"'), build_start)
+        self.assertIn(r'-nostdinc++ -isystem \"$SDK_DIR/include/c++/v1\"', script[build_start:])
+        self.assertIn("${MUSL_TRIPLE:+-D_LIBCPP_HAS_MUSL_LIBC=1}", script[build_start:])
 
     def test_build_script_reads_contract_and_uses_nested_sysroot(self):
         script = BUILD.read_text(encoding="utf-8")
