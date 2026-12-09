@@ -1,0 +1,89 @@
+name: build-host-tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example llvm-23.1.6-host-tools-v1
+        required: true
+        type: string
+      publish:
+        description: Publish a GitHub Release
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags: ['llvm-*-host-tools-*']
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x86_64, linux-aarch64, macos-arm64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install zstd if needed
+        run: |
+          if ! command -v zstd > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+      - name: Pack host tools and smoke-test the native target
+        run: |
+          if ! python3 -B scripts/pack_host_tools.py pack \
+            --target "${{ matrix.target }}" --version-file toolchain.versions.json \
+            --tag "$RELEASE_TAG" --output-dir "$RUNNER_TEMP/dist" \
+            --work-dir "$RUNNER_TEMP" > "$RUNNER_TEMP/host-tools.log" 2>&1; then
+            tail -n 80 "$RUNNER_TEMP/host-tools.log"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kova-host-tools-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/*.tar.zst
+            ${{ runner.temp }}/dist/*.tar.zst.sha256
+            ${{ runner.temp }}/dist/*.manifest.json
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: kova-host-tools-*
+          path: artifacts
+          merge-multiple: true
+      - name: Merge manifests and verify archives
+        run: |
+          python3 -B scripts/pack_host_tools.py merge-manifests \
+            --input-dir artifacts --tag "$RELEASE_TAG" --output-dir dist
+          cp artifacts/*.tar.zst artifacts/*.tar.zst.sha256 dist/
+          cd dist
+          sha256sum -c SHA256SUMS
+          sha256sum -c ./*.tar.zst.sha256
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/*.tar.zst dist/*.tar.zst.sha256 dist/manifest.json dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Kova Clang host tools $RELEASE_TAG" --generate-notes

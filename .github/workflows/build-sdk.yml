@@ -13,7 +13,7 @@ on:
         default: false
         type: boolean
   push:
-    tags: ['llvm-*']
+    tags: ['llvm-*-sdk-*']
 
 permissions:
   contents: read
