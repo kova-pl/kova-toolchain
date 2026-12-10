@@ -119,6 +119,7 @@ else:
 PY
 }
 
+SDK_SCHEMA_VERSION="$(json_value sdk_schema_version)"
 LLVM_VERSION="$(json_value llvm_version)"
 LLVM_SRC_URL="$(json_value llvm_src_url)"
 LLVM_SRC_SHA256="$(json_value llvm_src_sha256)"
@@ -352,7 +353,52 @@ temporary.replace(stamp)
 PY
 }
 
-if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && aws_lc_stamp check && verify_sdk 2>/dev/null; then
+source_pins_stamp() {
+    local pins=(
+        "sdk_schema_version=$SDK_SCHEMA_VERSION"
+        "os=$OS_KIND"
+        "target=$TARGET"
+        "zlib_version=$ZLIB_VERSION"
+        "zlib_sha256=$ZLIB_SHA256"
+        "zstd_version=$ZSTD_VERSION"
+        "zstd_sha256=$ZSTD_SHA256"
+        "llvm_version=$LLVM_VERSION"
+        "llvm_src_sha256=$LLVM_SRC_SHA256"
+        "aws_lc_version=$AWS_LC_VERSION"
+        "aws_lc_sha256=$AWS_LC_SHA256"
+    )
+    if [[ "$OS_KIND" == "linux" ]]; then
+        pins+=("musl_version=$MUSL_VERSION" "musl_sha256=$MUSL_SHA256")
+    else
+        pins+=("macos_deployment_target=$MACOS_DEPLOYMENT_TARGET")
+    fi
+
+    python3 - "$1" "$SDK_DIR" "${pins[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+action, sdk_dir, *fields = sys.argv[1:]
+stamp = Path(sdk_dir) / ".source-pins.json"
+pins = dict(field.split("=", 1) for field in fields)
+pins["stamp_version"] = 1
+if action == "check":
+    try:
+        cached_pins = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit(1)
+    sys.exit(cached_pins != pins)
+
+with TemporaryDirectory(dir=stamp.parent) as temp_dir:
+    temporary = Path(temp_dir) / stamp.name
+    temporary.write_text(json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(stamp)
+PY
+}
+
+if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] &&
+    source_pins_stamp check && aws_lc_stamp check && verify_sdk 2>/dev/null; then
     echo "Restored verified static SDK from $SDK_DIR"
     python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
         --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" >/dev/null
@@ -640,5 +686,6 @@ python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
 
 verify_sdk
 aws_lc_stamp write
+source_pins_stamp write
 export_sdk_environment
 echo "Built and verified static LLVM ${LLVM_VERSION} + LLD SDK at $SDK_DIR"

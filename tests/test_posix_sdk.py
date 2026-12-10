@@ -229,6 +229,19 @@ curl() {
                 json.dumps({key: VERSIONS[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
                 encoding="utf-8",
             )
+            (sdk / ".source-pins.json").write_text(
+                json.dumps({
+                    "stamp_version": 1,
+                    "sdk_schema_version": str(VERSIONS["sdk_schema_version"]),
+                    "os": "macos",
+                    "target": "macos-arm64",
+                    **{key: VERSIONS[key] for key in (
+                        "zlib_version", "zlib_sha256", "zstd_version", "zstd_sha256", "llvm_version",
+                        "llvm_src_sha256", "aws_lc_version", "aws_lc_sha256", "macos_deployment_target",
+                    )},
+                }),
+                encoding="utf-8",
+            )
             command = ["bash", str(build), "--target", "macos-arm64", "--sdk-dir", str(sdk)]
             cached = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(cached.returncode, 0, cached.stderr)
