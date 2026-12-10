@@ -149,7 +149,7 @@ class PosixSdkContractTests(unittest.TestCase):
 
     def test_aws_lc_cmake_uses_static_archives_and_target_assembly(self):
         script = BUILD.read_text(encoding="utf-8")
-        aws_lc = script[script.index('fetch_tarball "$AWS_LC_URL"'):script.index('cmake --install "$WORK/aws-lc-build"')]
+        aws_lc = script[script.index('cmake -S "$WORK/aws-lc-src"'):script.index('cmake --install "$WORK/aws-lc-build"')]
         for arg in (
             "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DBUILD_TOOL=OFF",
             "-DDISABLE_GO=ON", "-DDISABLE_PERL=ON", "-DOPENSSL_NO_ASM=OFF",
