@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +45,97 @@ class PosixSdkContractTests(unittest.TestCase):
                     "include/openssl/ssl.h", "share/licenses/AWS-LC.txt",
                 ):
                     self.assertIn(path, plan["required_artifacts"])
+
+    def test_rejects_missing_and_malformed_source_pins(self):
+        pin_names = ("llvm_src", "musl", "aws_lc", "zlib", "zstd")
+        fields = {
+            **{f"{name}_url": "https:///no-host.tar.gz" for name in (*pin_names, "musl_fallback")},
+            **{f"{name}_sha256": "g" * 64 for name in pin_names},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            build = scripts / BUILD.name
+            shutil.copyfile(BUILD, build)
+            versions_file = root / "toolchain.versions.json"
+            for field, malformed in fields.items():
+                for value in (None, malformed):
+                    with self.subTest(field=field, value=value):
+                        versions = VERSIONS.copy()
+                        if value is None:
+                            del versions[field]
+                        else:
+                            versions[field] = value
+                        versions_file.write_text(json.dumps(versions), encoding="utf-8")
+                        result = subprocess.run(
+                            ["bash", str(build), "--target", "macos-arm64", "--print-plan"],
+                            capture_output=True, text=True, check=False, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(f"error: {field} must be", result.stderr)
+                        self.assertEqual(result.stdout, "")
+
+    def test_fetch_verified_tarball_checks_checksum_before_returning(self):
+        script = BUILD.read_text(encoding="utf-8")
+        helpers = script[script.index("\nverify_sha256() {"):script.index("\naws_lc_stamp() {")]
+        mock_curl = """
+curl() {
+    while [[ "$1" != --output ]]; do shift; done
+    local destination="$2" url="$4"
+    printf '%s\\n' "$url" >> "$ATTEMPTS"
+    test ! -e "$destination" || return 99
+    case "$url" in
+        */unavailable) printf 'partial download' > "$destination"; return 22 ;;
+        */release) cp -- "$ARCHIVE" "$destination" ;;
+        */tampered) cp -- "$ARCHIVE" "$destination"; printf 'tampered' >> "$destination" ;;
+        *) return 99 ;;
+    esac
+}
+"""
+        download = (
+            'set -euo pipefail\n' + helpers + mock_curl +
+            '\nfetch_verified_tarball "$@"\nprintf "verified\\n"\n'
+        )
+        cases = (
+            (("release", "tampered"), ("release",), 0, ""),
+            (("tampered", "release"), ("tampered",), 1, "SHA-256 mismatch"),
+            (("unavailable", "release"), ("unavailable", "release"), 0, ""),
+            (("unavailable", "tampered"), ("unavailable", "tampered"), 1, "SHA-256 mismatch"),
+            (("unavailable",), ("unavailable",), 1, "failed to download source archive"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "fixture.tar.gz"
+            with tarfile.open(source, "w:gz") as archive:
+                archive.addfile(tarfile.TarInfo("source/README"))
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            destination = root / "download with spaces.tar.gz"
+            attempts = root / "attempts.txt"
+            for urls, expected_attempts, status, error in cases:
+                with self.subTest(urls=urls):
+                    result = subprocess.run(
+                        [
+                            "bash", "-c", download, "test", str(destination), digest.upper(),
+                            *(f"https://example.invalid/{url}" for url in urls),
+                        ],
+                        env=os.environ | {"ARCHIVE": str(source), "ATTEMPTS": str(attempts)},
+                        capture_output=True, text=True, check=False, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(
+                        attempts.read_text(encoding="utf-8").splitlines(),
+                        [f"https://example.invalid/{url}" for url in expected_attempts],
+                    )
+                    attempts.unlink()
+                    if status == 0:
+                        self.assertEqual(result.stdout, "verified\n")
+                        self.assertEqual(destination.read_bytes(), source.read_bytes())
+                        destination.unlink()
+                    else:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(error, result.stderr)
+                        self.assertFalse(destination.exists())
 
     def write_aws_lc_header(self, sdk: Path, version: str):
         (sdk / "include/openssl/base.h").write_text(
