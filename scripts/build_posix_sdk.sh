@@ -81,9 +81,35 @@ fi
 json_value() {
     python3 - "$VERSIONS_FILE" "$1" <<'PY'
 import json
+import re
 import sys
+from urllib.parse import urlsplit
 
-value = json.load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]]
+filename, key = sys.argv[1:]
+with open(filename, encoding="utf-8") as contract:
+    value = json.load(contract).get(key)
+
+if key.endswith("_url"):
+    host_label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    try:
+        url = urlsplit(value) if isinstance(value, str) else None
+        valid_url = (
+            url and url.scheme == "https" and url.path not in ("", "/")
+            and re.fullmatch(rf"{host_label}(?:\.{host_label})*", url.hostname or "")
+            and url.username is None and not url.netloc.endswith(":")
+            and (url.port is None or url.port > 0)
+            and not re.search(r"[#\\\s\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", value)
+        )
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        sys.exit(f"error: {key} must be an HTTPS archive URL in {filename}")
+elif key.endswith("_sha256"):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        sys.exit(f"error: {key} must be a 64-digit hexadecimal SHA-256 digest in {filename}")
+elif value is None:
+    sys.exit(f"error: missing {key} in {filename}")
+
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -93,13 +119,23 @@ else:
 PY
 }
 
+SDK_SCHEMA_VERSION="$(json_value sdk_schema_version)"
 LLVM_VERSION="$(json_value llvm_version)"
+LLVM_SRC_URL="$(json_value llvm_src_url)"
+LLVM_SRC_SHA256="$(json_value llvm_src_sha256)"
 MUSL_VERSION="$(json_value musl_version)"
+MUSL_URL="$(json_value musl_url)"
+MUSL_FALLBACK_URL="$(json_value musl_fallback_url)"
+MUSL_SHA256="$(json_value musl_sha256)"
 AWS_LC_VERSION="$(json_value aws_lc_version)"
 AWS_LC_URL="$(json_value aws_lc_url)"
 AWS_LC_SHA256="$(json_value aws_lc_sha256)"
 ZLIB_VERSION="$(json_value zlib_version)"
+ZLIB_URL="$(json_value zlib_url)"
+ZLIB_SHA256="$(json_value zlib_sha256)"
 ZSTD_VERSION="$(json_value zstd_version)"
+ZSTD_URL="$(json_value zstd_url)"
+ZSTD_SHA256="$(json_value zstd_sha256)"
 MACOS_DEPLOYMENT_TARGET="$(json_value macos_deployment_target)"
 
 if [[ -z "$SDK_DIR" ]]; then
@@ -260,10 +296,39 @@ HOST_AR="$(command -v llvm-ar-23 || command -v llvm-ar || command -v ar)"
 HOST_RANLIB="$(command -v llvm-ranlib-23 || command -v llvm-ranlib || command -v ranlib)"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
-fetch_tarball() {
-    local url="$1" destination="$2"
-    curl --fail --silent --show-error --location --retry 3 \
-        --connect-timeout 30 --max-time 900 --output "$destination" "$url"
+verify_sha256() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib
+import sys
+
+filename, expected = sys.argv[1:]
+digest = hashlib.sha256()
+with open(filename, "rb") as archive:
+    for block in iter(lambda: archive.read(1024 * 1024), b""):
+        digest.update(block)
+actual = digest.hexdigest()
+if actual != expected.lower():
+    sys.exit(f"error: SHA-256 mismatch for {filename}: expected {expected}, got {actual}")
+PY
+}
+
+fetch_verified_tarball() {
+    local destination="$1" expected_sha256="$2" url
+    shift 2
+    for url in "$@"; do
+        if curl --disable --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 900 --output "$destination" -- "$url"; then
+            if ! verify_sha256 "$destination" "$expected_sha256"; then
+                rm -f -- "$destination"
+                exit 1
+            fi
+            return 0
+        fi
+        rm -f -- "$destination"
+    done
+    echo "error: failed to download source archive ${destination##*/}" >&2
+    exit 1
 }
 
 aws_lc_stamp() {
@@ -288,7 +353,52 @@ temporary.replace(stamp)
 PY
 }
 
-if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && aws_lc_stamp check && verify_sdk 2>/dev/null; then
+source_pins_stamp() {
+    local pins=(
+        "sdk_schema_version=$SDK_SCHEMA_VERSION"
+        "os=$OS_KIND"
+        "target=$TARGET"
+        "zlib_version=$ZLIB_VERSION"
+        "zlib_sha256=$ZLIB_SHA256"
+        "zstd_version=$ZSTD_VERSION"
+        "zstd_sha256=$ZSTD_SHA256"
+        "llvm_version=$LLVM_VERSION"
+        "llvm_src_sha256=$LLVM_SRC_SHA256"
+        "aws_lc_version=$AWS_LC_VERSION"
+        "aws_lc_sha256=$AWS_LC_SHA256"
+    )
+    if [[ "$OS_KIND" == "linux" ]]; then
+        pins+=("musl_version=$MUSL_VERSION" "musl_sha256=$MUSL_SHA256")
+    else
+        pins+=("macos_deployment_target=$MACOS_DEPLOYMENT_TARGET")
+    fi
+
+    python3 - "$1" "$SDK_DIR" "${pins[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+action, sdk_dir, *fields = sys.argv[1:]
+stamp = Path(sdk_dir) / ".source-pins.json"
+pins = dict(field.split("=", 1) for field in fields)
+pins["stamp_version"] = 1
+if action == "check":
+    try:
+        cached_pins = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit(1)
+    sys.exit(cached_pins != pins)
+
+with TemporaryDirectory(dir=stamp.parent) as temp_dir:
+    temporary = Path(temp_dir) / stamp.name
+    temporary.write_text(json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(stamp)
+PY
+}
+
+if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] &&
+    source_pins_stamp check && aws_lc_stamp check && verify_sdk 2>/dev/null; then
     echo "Restored verified static SDK from $SDK_DIR"
     python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
         --sdk-dir "$SDK_DIR" --producer-prefix "$SDK_DIR" >/dev/null
@@ -305,12 +415,9 @@ WORK="$(cd -- "$WORK" && pwd -P)"
 if [[ "$OS_KIND" == "linux" ]]; then
     mkdir -p "$MUSL_DIR"
     echo "[1/6] Building static musl ${MUSL_VERSION} sysroot at ${MUSL_DIR}..."
-    if fetch_tarball "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" "$WORK/musl.tar.gz"; then
-        mkdir -p "$WORK/musl-src"
-        tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
-    else
-        git clone --depth 1 --branch "v${MUSL_VERSION}" https://github.com/ifduyue/musl.git "$WORK/musl-src"
-    fi
+    fetch_verified_tarball "$WORK/musl.tar.gz" "$MUSL_SHA256" "$MUSL_URL" "$MUSL_FALLBACK_URL"
+    mkdir -p "$WORK/musl-src"
+    tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
     cp -f "$WORK/musl-src/COPYRIGHT" "$SDK_DIR/share/licenses/musl.txt"
     (
         cd "$WORK/musl-src"
@@ -354,7 +461,7 @@ else
 fi
 
 echo "[2/6] Building static zlib ${ZLIB_VERSION} and zstd ${ZSTD_VERSION}..."
-fetch_tarball "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "$WORK/zlib.tar.gz"
+fetch_verified_tarball "$WORK/zlib.tar.gz" "$ZLIB_SHA256" "$ZLIB_URL"
 mkdir -p "$WORK/zlib-src"
 tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1
 cp -f "$WORK/zlib-src/LICENSE" "$SDK_DIR/share/licenses/Zlib.txt"
@@ -370,7 +477,7 @@ if [[ "$OS_KIND" == "linux" ]]; then
     cp -f "$SDK_DIR/include/zlib.h" "$SDK_DIR/include/zconf.h" "$MUSL_DIR/include/"
 fi
 
-fetch_tarball "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz" "$WORK/zstd.tar.gz"
+fetch_verified_tarball "$WORK/zstd.tar.gz" "$ZSTD_SHA256" "$ZSTD_URL"
 mkdir -p "$WORK/zstd-src"
 tar -xzf "$WORK/zstd.tar.gz" -C "$WORK/zstd-src" --strip-components=1
 cp -f "$WORK/zstd-src/LICENSE" "$SDK_DIR/share/licenses/Zstd.txt"
@@ -394,11 +501,8 @@ cmake --install "$WORK/zstd-build"
 
 echo "[3/6] Downloading llvm-project ${LLVM_VERSION} source..."
 mkdir -p "$WORK/llvm-src"
-if fetch_tarball "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz" "$WORK/llvm.tar.xz"; then
-    tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm-src" --strip-components=1
-else
-    git clone --depth 1 --branch "llvmorg-${LLVM_VERSION}" https://github.com/llvm/llvm-project.git "$WORK/llvm-src"
-fi
+fetch_verified_tarball "$WORK/llvm.tar.xz" "$LLVM_SRC_SHA256" "$LLVM_SRC_URL"
+tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm-src" --strip-components=1
 cp -f "$WORK/llvm-src/llvm/LICENSE.TXT" "$SDK_DIR/share/licenses/LLVM.txt"
 
 if [[ "$OS_KIND" == "linux" ]]; then
@@ -507,12 +611,7 @@ echo "[5/6] Building static AWS-LC ${AWS_LC_VERSION}..."
 AWS_LC_SOURCE_MAP="-ffile-prefix-map=\"$WORK\"=."
 AWS_LC_CXX_FLAGS="$AWS_LC_SOURCE_MAP -nostdinc++ -isystem \"$SDK_DIR/include/c++/v1\""
 AWS_LC_CXX_FLAGS+=" -ffile-prefix-map=\"$SDK_DIR\"=. ${MUSL_TRIPLE:+-D_LIBCPP_HAS_MUSL_LIBC=1}"
-fetch_tarball "$AWS_LC_URL" "$WORK/aws-lc.tar.gz"
-if [[ "$OS_KIND" == "linux" ]]; then
-    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | sha256sum --check
-else
-    printf '%s  %s\n' "$AWS_LC_SHA256" "$WORK/aws-lc.tar.gz" | shasum -a 256 --check
-fi
+fetch_verified_tarball "$WORK/aws-lc.tar.gz" "$AWS_LC_SHA256" "$AWS_LC_URL"
 mkdir -p "$WORK/aws-lc-src"
 tar -xzf "$WORK/aws-lc.tar.gz" -C "$WORK/aws-lc-src" --strip-components=1
 cmake -S "$WORK/aws-lc-src" -B "$WORK/aws-lc-build" -G Ninja \
@@ -587,5 +686,6 @@ python3 "$SCRIPT_DIR/relocate_and_pack.py" sanitize \
 
 verify_sdk
 aws_lc_stamp write
+source_pins_stamp write
 export_sdk_environment
 echo "Built and verified static LLVM ${LLVM_VERSION} + LLD SDK at $SDK_DIR"

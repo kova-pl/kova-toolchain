@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,31 +46,123 @@ class PosixSdkContractTests(unittest.TestCase):
                 ):
                     self.assertIn(path, plan["required_artifacts"])
 
+    def test_rejects_missing_and_malformed_source_pins(self):
+        pin_names = ("llvm_src", "musl", "aws_lc", "zlib", "zstd")
+        fields = {
+            **{f"{name}_url": "https:///no-host.tar.gz" for name in (*pin_names, "musl_fallback")},
+            **{f"{name}_sha256": "g" * 64 for name in pin_names},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            build = scripts / BUILD.name
+            shutil.copyfile(BUILD, build)
+            versions_file = root / "toolchain.versions.json"
+            for field, malformed in fields.items():
+                for value in (None, malformed):
+                    with self.subTest(field=field, value=value):
+                        versions = VERSIONS.copy()
+                        if value is None:
+                            del versions[field]
+                        else:
+                            versions[field] = value
+                        versions_file.write_text(json.dumps(versions), encoding="utf-8")
+                        result = subprocess.run(
+                            ["bash", str(build), "--target", "macos-arm64", "--print-plan"],
+                            capture_output=True, text=True, check=False, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(f"error: {field} must be", result.stderr)
+                        self.assertEqual(result.stdout, "")
+
+    def test_fetch_verified_tarball_checks_checksum_before_returning(self):
+        script = BUILD.read_text(encoding="utf-8")
+        helpers = script[script.index("\nverify_sha256() {"):script.index("\naws_lc_stamp() {")]
+        mock_curl = """
+curl() {
+    while [[ "$1" != --output ]]; do shift; done
+    local destination="$2" url="$4"
+    printf '%s\\n' "$url" >> "$ATTEMPTS"
+    test ! -e "$destination" || return 99
+    case "$url" in
+        */unavailable) printf 'partial download' > "$destination"; return 22 ;;
+        */release) cp -- "$ARCHIVE" "$destination" ;;
+        */tampered) cp -- "$ARCHIVE" "$destination"; printf 'tampered' >> "$destination" ;;
+        *) return 99 ;;
+    esac
+}
+"""
+        download = (
+            'set -euo pipefail\n' + helpers + mock_curl +
+            '\nfetch_verified_tarball "$@"\nprintf "verified\\n"\n'
+        )
+        cases = (
+            (("release", "tampered"), ("release",), 0, ""),
+            (("tampered", "release"), ("tampered",), 1, "SHA-256 mismatch"),
+            (("unavailable", "release"), ("unavailable", "release"), 0, ""),
+            (("unavailable", "tampered"), ("unavailable", "tampered"), 1, "SHA-256 mismatch"),
+            (("unavailable",), ("unavailable",), 1, "failed to download source archive"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "fixture.tar.gz"
+            with tarfile.open(source, "w:gz") as archive:
+                archive.addfile(tarfile.TarInfo("source/README"))
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            destination = root / "download with spaces.tar.gz"
+            attempts = root / "attempts.txt"
+            for urls, expected_attempts, status, error in cases:
+                with self.subTest(urls=urls):
+                    result = subprocess.run(
+                        [
+                            "bash", "-c", download, "test", str(destination), digest.upper(),
+                            *(f"https://example.invalid/{url}" for url in urls),
+                        ],
+                        env=os.environ | {"ARCHIVE": str(source), "ATTEMPTS": str(attempts)},
+                        capture_output=True, text=True, check=False, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(
+                        attempts.read_text(encoding="utf-8").splitlines(),
+                        [f"https://example.invalid/{url}" for url in expected_attempts],
+                    )
+                    attempts.unlink()
+                    if status == 0:
+                        self.assertEqual(result.stdout, "verified\n")
+                        self.assertEqual(destination.read_bytes(), source.read_bytes())
+                        destination.unlink()
+                    else:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(error, result.stderr)
+                        self.assertFalse(destination.exists())
+
     def write_aws_lc_header(self, sdk: Path, version: str):
         (sdk / "include/openssl/base.h").write_text(
             f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{version}"\n',
             encoding="utf-8",
         )
 
+    def write_sdk_layout(self, sdk: Path, target: str):
+        result = self.run_build("--target", target, "--print-plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        artifacts = plan["required_artifacts"]
+        if plan["os"] == "linux":
+            artifacts += [
+                "sysroot/lib/crti.o", "sysroot/lib/crtn.o", "sysroot/lib/libcompiler_rt.a",
+                "sysroot/lib/libz.a", "include/zlib.h", "include/zconf.h",
+            ]
+        for relative in artifacts:
+            path = sdk / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
+
     def test_verify_only_accepts_nested_static_layout_and_rejects_shared_libs(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk = Path(tmp) / "sdk with spaces"
-            plan = json.loads(self.run_build("--target", "linux-x86_64", "--print-plan").stdout)
-            for relative in plan["required_artifacts"]:
-                path = sdk / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"!<arch>\n")
-            (sdk / "include/zlib.h").write_text("#define ZLIB_VERSION \"1.3.1\"\n", encoding="utf-8")
-            (sdk / "include/zconf.h").write_text("#define ZCONF_H\n", encoding="utf-8")
-            self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
-            for relative in (
-                "sysroot/lib/crt1.o", "sysroot/lib/crti.o", "sysroot/lib/crtn.o",
-                "sysroot/lib/libc.a", "sysroot/lib/libcompiler_rt.a", "sysroot/lib/libz.a",
-            ):
-                path = sdk / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"!<arch>\n")
-
+            self.write_sdk_layout(sdk, "linux-x86_64")
             ok = self.run_build(
                 "--target", "linux-x86_64", "--sdk-dir", str(sdk), "--verify-only"
             )
@@ -83,11 +177,7 @@ class PosixSdkContractTests(unittest.TestCase):
             self.assertIn("forbidden shared library", bad.stderr)
             stray.unlink()
 
-            macos_plan = json.loads(self.run_build("--target", "macos-arm64", "--print-plan").stdout)
-            for relative in macos_plan["required_artifacts"]:
-                path = sdk / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"!<arch>\n")
+            self.write_sdk_layout(sdk, "macos-arm64")
             self.write_aws_lc_header(sdk, "0.0.0")
             wrong_version = self.run_build(
                 "--target", "macos-arm64", "--sdk-dir", str(sdk), "--verify-only"
@@ -103,53 +193,125 @@ class PosixSdkContractTests(unittest.TestCase):
             self.assertNotEqual(bad_dylib.returncode, 0)
             self.assertIn("forbidden shared library", bad_dylib.stderr)
 
-    def test_cache_rebuilds_when_aws_lc_source_digest_changes(self):
+    def write_source_pins_stamp(self, sdk: Path, target: str):
+        os_kind = target.split("-", 1)[0]
+        fields = (
+            "zlib_version", "zlib_sha256", "zstd_version", "zstd_sha256", "llvm_version",
+            "llvm_src_sha256", "aws_lc_version", "aws_lc_sha256",
+        )
+        if os_kind == "linux":
+            fields += ("musl_version", "musl_sha256")
+        else:
+            fields += ("macos_deployment_target",)
+        (sdk / ".source-pins.json").write_text(
+            json.dumps({
+                "stamp_version": 1,
+                "sdk_schema_version": str(VERSIONS["sdk_schema_version"]),
+                "os": os_kind,
+                "target": target,
+                **{key: VERSIONS[key] for key in fields},
+            }),
+            encoding="utf-8",
+        )
+
+    def write_aws_lc_stamp(self, sdk: Path, versions: dict):
+        (sdk / ".aws-lc-source.json").write_text(
+            json.dumps({key: versions[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
+            encoding="utf-8",
+        )
+
+    def offline_cache_builder(self, root: Path, target: str):
+        scripts = root / "scripts"
+        scripts.mkdir()
+        build = scripts / BUILD.name
+        shutil.copyfile(BUILD, build)
+        shutil.copyfile(BUILD.with_name("relocate_and_pack.py"), scripts / "relocate_and_pack.py")
+        versions_file = root / "toolchain.versions.json"
+
+        # Stop at the first source download on Linux or the SDK lookup on macOS.
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        host = "Linux" if target.startswith("linux-") else "Darwin"
+        stop_rebuild = "echo 'rebuild started' >&2\nexit 23"
+        for name, body in (("uname", f"echo {host}"), ("curl", stop_rebuild), ("xcrun", stop_rebuild)):
+            command = bin_dir / name
+            command.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            command.chmod(0o755)
+        env = os.environ | {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(root),
+            "CC": "bash", "CXX": "bash", "GITHUB_ENV": "", "GITHUB_PATH": "",
+        }
+
+        def run(sdk, versions):
+            versions_file.write_text(json.dumps(versions), encoding="utf-8")
+            return subprocess.run(
+                ["bash", str(build), "--target", target, "--sdk-dir", str(sdk)],
+                env=env, capture_output=True, text=True, check=False, timeout=30,
+            )
+
+        return run
+
+    def test_linux_cache_requires_all_source_pins(self):
+        target = "linux-x86_64"
+        changes = {
+            "missing stamp": {},
+            "SDK schema version": {"sdk_schema_version": VERSIONS["sdk_schema_version"] + 1},
+            **{f"{source}_sha256": {f"{source}_sha256": "0" * 64}
+               for source in ("musl", "zlib", "zstd", "llvm_src", "aws_lc")},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            sdk = root / "sdk with spaces"
-            scripts = root / "scripts"
-            scripts.mkdir()
-            build = scripts / BUILD.name
-            shutil.copyfile(BUILD, build)
-            shutil.copyfile(BUILD.with_name("relocate_and_pack.py"), scripts / "relocate_and_pack.py")
-            versions_file = root / "toolchain.versions.json"
-            versions_file.write_text(json.dumps(VERSIONS), encoding="utf-8")
-
-            # Stop at the first macOS build step if the cached SDK is rejected.
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            for name, body in (("uname", "echo Darwin"), ("xcrun", "echo 'rebuild started' >&2\nexit 23")):
-                command = bin_dir / name
-                command.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
-                command.chmod(0o755)
-            env = os.environ | {
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": tmp,
-                "CC": "bash", "CXX": "bash", "GITHUB_ENV": "", "GITHUB_PATH": "",
-            }
-            plan = json.loads(self.run_build("--target", "macos-arm64", "--print-plan").stdout)
-            for relative in plan["required_artifacts"]:
-                path = sdk / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"!<arch>\n")
-            self.write_aws_lc_header(sdk, VERSIONS["aws_lc_version"])
-            (sdk / ".aws-lc-source.json").write_text(
-                json.dumps({key: VERSIONS[key] for key in ("aws_lc_version", "aws_lc_url", "aws_lc_sha256")}),
-                encoding="utf-8",
-            )
-            command = ["bash", str(build), "--target", "macos-arm64", "--sdk-dir", str(sdk)]
-            cached = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+            run = self.offline_cache_builder(root, target)
+            cached_sdk = root / "cached SDK"
+            self.write_sdk_layout(cached_sdk, target)
+            self.write_source_pins_stamp(cached_sdk, target)
+            self.write_aws_lc_stamp(cached_sdk, VERSIONS)
+            cached = run(cached_sdk, VERSIONS)
             self.assertEqual(cached.returncode, 0, cached.stderr)
             self.assertIn("Restored verified static SDK", cached.stdout)
 
-            versions_file.write_text(json.dumps(VERSIONS | {"aws_lc_sha256": "0" * 64}), encoding="utf-8")
-            stale = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(stale.returncode, 23, stale.stderr)
-            self.assertIn("rebuild started", stale.stderr)
-            self.assertFalse((sdk / ".aws-lc-source.json").exists())
+            for name, overrides in changes.items():
+                with self.subTest(change=name):
+                    sdk = root / name
+                    shutil.copytree(cached_sdk, sdk)
+                    if name == "missing stamp":
+                        (sdk / ".source-pins.json").unlink()
+                    versions = VERSIONS | overrides
+                    # Keep the legacy check passing even when the AWS-LC digest changes.
+                    self.write_aws_lc_stamp(sdk, versions)
+                    stale = run(sdk, versions)
+                    self.assertEqual(stale.returncode, 1, stale.stderr)
+                    self.assertIn("rebuild started", stale.stderr)
+                    self.assertFalse((sdk / ".source-pins.json").exists())
+
+    def test_macos_cache_requires_deployment_target_and_aws_lc_stamp(self):
+        target = "macos-arm64"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = self.offline_cache_builder(root, target)
+            cached_sdk = root / "cached SDK"
+            self.write_sdk_layout(cached_sdk, target)
+            self.write_source_pins_stamp(cached_sdk, target)
+            self.write_aws_lc_stamp(cached_sdk, VERSIONS)
+            cached = run(cached_sdk, VERSIONS)
+            self.assertEqual(cached.returncode, 0, cached.stderr)
+            self.assertIn("Restored verified static SDK", cached.stdout)
+
+            for field, value in (
+                ("macos_deployment_target", "14.0"),
+                ("aws_lc_url", "https://example.invalid/aws-lc.tar.gz"),
+            ):
+                with self.subTest(field=field):
+                    sdk = root / field
+                    shutil.copytree(cached_sdk, sdk)
+                    stale = run(sdk, VERSIONS | {field: value})
+                    self.assertEqual(stale.returncode, 23, stale.stderr)
+                    self.assertIn("rebuild started", stale.stderr)
+                    self.assertFalse((sdk / ".aws-lc-source.json").exists())
 
     def test_aws_lc_cmake_uses_static_archives_and_target_assembly(self):
         script = BUILD.read_text(encoding="utf-8")
-        aws_lc = script[script.index('fetch_tarball "$AWS_LC_URL"'):script.index('cmake --install "$WORK/aws-lc-build"')]
+        aws_lc = script[script.index('cmake -S "$WORK/aws-lc-src"'):script.index('cmake --install "$WORK/aws-lc-build"')]
         for arg in (
             "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DBUILD_TOOL=OFF",
             "-DDISABLE_GO=ON", "-DDISABLE_PERL=ON", "-DOPENSSL_NO_ASM=OFF",

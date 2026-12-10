@@ -10,12 +10,16 @@ Each POSIX SDK is one directory and one `.tar.zst`. The Linux musl sysroot is ne
 
 `toolchain.versions.json` pins:
 
-- LLVM 23.1.6 and the Windows upstream archive SHA-256
+- LLVM 23.1.6 with its source URL and SHA-256, plus the Windows upstream archive SHA-256
 - musl 1.2.5
 - AWS-LC 5.16.0 with its tagged source URL and verified SHA-256
 - zlib 1.3.1 and zstd 1.5.6
 - macOS deployment target 13.0
 - the four supported target names
+
+The POSIX source pins include the upstream URLs and SHA-256 digests for musl, zlib, zstd, LLVM, and AWS-LC. The Debian musl fallback uses the same digest as the upstream musl archive.
+
+The `macos-arm64` host-tools pin stays at LLVM 23.1.5 because LLVM 23.1.6 and 23.1.7 have no `macOS-ARM64` release archive. [LLVM 23.1.6 assets](https://github.com/llvm/llvm-project/releases/expanded_assets/llvmorg-23.1.6) and [LLVM 23.1.7 assets](https://github.com/llvm/llvm-project/releases/expanded_assets/llvmorg-23.1.7).
 
 The POSIX build targets are pruned to the host family plus WebAssembly. Linux builds use the static musl sysroot at `sysroot/`. macOS uses the platform SDK and deployment target 13.0. All LLVM/LLD libraries are static. The packer rejects `.so`, `.so.*`, and `.dylib` files on POSIX and crypto DLLs on Windows.
 
