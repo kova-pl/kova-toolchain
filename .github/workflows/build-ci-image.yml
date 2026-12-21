@@ -1,0 +1,102 @@
+name: build-ci-image
+
+on:
+  pull_request:
+    paths:
+      - 'docker/ci-linux-x64/**'
+      - '.github/workflows/build-ci-image.yml'
+      - 'toolchain.versions.json'
+  push:
+    branches: [main]
+    paths:
+      - 'docker/ci-linux-x64/**'
+      - '.github/workflows/build-ci-image.yml'
+      - 'toolchain.versions.json'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional additional image tag
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Read host tools pin
+        id: versions
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          versions = json.loads(Path("toolchain.versions.json").read_text(encoding="utf-8"))
+          host_tools = versions["host_tools"]["linux-x86_64"]
+          print(f"llvm_host_tools_url={host_tools['upstream_url']}")
+          print(f"llvm_host_tools_sha256={host_tools['upstream_sha256']}")
+          PY
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build CI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ci-linux-x64/Dockerfile
+          build-args: |
+            LLVM_HOST_TOOLS_URL=${{ steps.versions.outputs.llvm_host_tools_url }}
+            LLVM_HOST_TOOLS_SHA256=${{ steps.versions.outputs.llvm_host_tools_sha256 }}
+          load: true
+          push: false
+          tags: ghcr.io/kova-pl/ci-linux-x64:ci-${{ github.sha }}
+
+      - name: Smoke test CI image
+        run: |
+          docker run --rm ghcr.io/kova-pl/ci-linux-x64:ci-${GITHUB_SHA} bash -euo pipefail -c '
+            cmake --version
+            ninja --version
+            clang --version
+            ld.lld --version
+            sccache --version
+            ccache --version
+            oras version
+            python3 --version
+            test -f /usr/include/sqlite3.h
+            test -f /opt/kova-sdk/lib/cmake/llvm/LLVMConfig.cmake
+            test -f /opt/kova-host-tools/bin/clang
+            test "$KOVA_SDK_DIR" = /opt/kova-sdk
+            test "$KOVA_HOST_TOOLS_DIR" = /opt/kova-host-tools
+            test "$LLVM_ROOT" = /opt/kova-sdk
+          '
+
+      - name: Push CI image
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            image_tag="${{ inputs.tag }}"
+          else
+            image_tag="sha-${GITHUB_SHA::12}"
+          fi
+          image="ghcr.io/kova-pl/ci-linux-x64"
+          source_tag="$image:ci-${GITHUB_SHA}"
+          docker tag "$source_tag" "$image:latest"
+          docker tag "$source_tag" "$image:$image_tag"
+          docker push "$image:latest"
+          docker push "$image:$image_tag"
