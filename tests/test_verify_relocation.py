@@ -224,6 +224,49 @@ class VerifyRelocationGuardsTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(f"lib/{archive_name}", res.stderr)
 
+    def test_verifier_checks_relocated_vcpkg_openssl_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk"
+            sdk.mkdir()
+            self.write_metadata(sdk, "windows-x86_64")
+            for relative, contents in {
+                "lib/ssl.lib": b"!<arch>\n",
+                "lib/crypto.lib": b"!<arch>\n",
+                "include/openssl/base.h": (
+                    f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{VERSIONS["aws_lc_version"]}"\n'
+                ).encode(),
+                "include/openssl/service_indicator.h": b"",
+                "include/openssl/sha.h": b"",
+                "include/openssl/ssl.h": b"",
+                "share/licenses/AWS-LC.txt": b"license",
+                "vcpkg-installed/x64-windows-static/lib/libcrypto.lib": b"fixture",
+                "vcpkg-installed/x64-windows-static/lib/libssl.lib": b"fixture",
+                "vcpkg-installed/x64-windows-static/lib/zlib.lib": b"fixture",
+                "vcpkg-installed/x64-windows-static/lib/zstd.lib": b"fixture",
+                "vcpkg-installed/x64-windows-static/lib/libxml2.lib": b"fixture",
+                "vcpkg-installed/x64-windows-static/include/openssl/ssl.h": b"fixture",
+            }.items():
+                path = sdk / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+            archive = root / "windows.tar.zst"
+            deterministic_tar(sdk, archive)
+            args = mock.Mock(
+                archive=str(archive), target="windows-x86_64", producer_prefix=str(root / "producer"),
+                work_dir=str(root / "work"),
+            )
+            exe = root / "smoke.exe"
+            with mock.patch.object(verify_relocation, "build_smoke", return_value=exe), \
+                    mock.patch.object(verify_relocation, "run_checked"), \
+                    mock.patch.object(verify_relocation, "audit_windows_binary"):
+                verify_relocation.verify(args)
+
+            (sdk / "vcpkg-installed/x64-windows-static/lib/libcrypto.lib").unlink()
+            deterministic_tar(sdk, archive)
+            with self.assertRaisesRegex(SystemExit, "static Windows SDK is missing openssl-crypto"):
+                verify_relocation.verify(args)
+
     def test_verifier_rejects_invalid_aws_lc_provenance_and_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
