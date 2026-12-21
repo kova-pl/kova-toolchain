@@ -223,7 +223,12 @@ WINDOWS_STATIC_LIBRARY_GROUPS = {
     "zlib": ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"),
     "zstd": ("zstd.lib", "zstd_static.lib"),
     "libxml2": ("libxml2.lib", "libxml2s.lib"),
+    "openssl-crypto": ("libcrypto.lib",),
+    "openssl-ssl": ("libssl.lib",),
 }
+WINDOWS_VCPKG_REQUIRED_ARTIFACTS = (
+    "vcpkg-installed/x64-windows-static/include/openssl/ssl.h",
+)
 
 
 def _first_artifact(root: Path, directory: str, names: tuple[str, ...]) -> str | None:
@@ -258,6 +263,7 @@ def windows_required_artifacts(root: Path, base: list[str] | None = None) -> lis
                 + ", ".join(names)
             )
         required.append(resolved)
+    require_artifacts(root, list(WINDOWS_VCPKG_REQUIRED_ARTIFACTS))
     return sorted(required)
 
 

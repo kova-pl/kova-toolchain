@@ -129,6 +129,9 @@ class RelocateAndPackTests(unittest.TestCase):
                         "vcpkg-installed/x64-windows-static/lib/zlib.lib",
                         "vcpkg-installed/x64-windows-static/lib/zstd.lib",
                         "vcpkg-installed/x64-windows-static/lib/libxml2.lib",
+                        "vcpkg-installed/x64-windows-static/lib/libcrypto.lib",
+                        "vcpkg-installed/x64-windows-static/lib/libssl.lib",
+                        "vcpkg-installed/x64-windows-static/include/openssl/ssl.h",
                     ],
                 }
                 for rel in ["lib/cmake/llvm/LLVMConfig.cmake", "lib/cmake/lld/LLDConfig.cmake", *required_by_target[target]]:
@@ -428,12 +431,16 @@ class RelocateAndPackTests(unittest.TestCase):
             "zlib": zlib_names,
             "zstd": library_names.get("zstd", ("zstd.lib",)),
             "libxml2": library_names.get("libxml2", ("libxml2.lib",)),
+            "openssl": ("libcrypto.lib", "libssl.lib"),
         }
         for names_for_group in names.values():
             for name in names_for_group:
                 path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture\n", encoding="utf-8")
+        header = sdk / "vcpkg-installed/x64-windows-static/include/openssl/ssl.h"
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text("/* fixture */\n", encoding="utf-8")
         output = root / "dist"
         result = self.run_tool(
             "pack", "--target", "windows-x86_64", "--sdk-dir", str(sdk),
@@ -477,6 +484,19 @@ class RelocateAndPackTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("static Windows SDK is missing zlib", result.stderr)
             self.assertIn("zlib.lib, libzs.lib, zs.lib, zlibstatic.lib", result.stderr)
+
+    def test_pack_windows_fails_when_openssl_archive_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk, _, result = self.pack_windows_fixture(Path(tmp), ("zlib.lib",))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (sdk / "vcpkg-installed/x64-windows-static/lib/libcrypto.lib").unlink()
+            result = self.run_tool(
+                "pack", "--target", "windows-x86_64", "--sdk-dir", str(sdk),
+                "--version-file", str(VERSIONS_PATH), "--tag", "test",
+                "--output-dir", str(Path(tmp) / "second-dist"),
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("static Windows SDK is missing openssl-crypto", result.stderr)
 
     def test_sanitized_cmake_config_resolves_in_spaced_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:

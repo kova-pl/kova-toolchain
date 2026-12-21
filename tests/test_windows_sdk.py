@@ -41,6 +41,9 @@ class WindowsSdkContractTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             text = "set(LLVM_VERSION 23.1.6)\n" if "LLVMConfig" in relative else "LLD\n"
             path.write_text(text, encoding="utf-8")
+        header = sdk / "vcpkg-installed/x64-windows-static/include/openssl/ssl.h"
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text("/* vcpkg OpenSSL fixture */\n", encoding="utf-8")
         (sdk / "include/openssl/base.h").write_text(
             f'#define OPENSSL_IS_AWSLC\n#define AWSLC_VERSION_NUMBER_STRING "{VERSIONS["aws_lc_version"]}"\n',
             encoding="utf-8",
@@ -50,6 +53,10 @@ class WindowsSdkContractTests(unittest.TestCase):
                 path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture\n", encoding="utf-8")
+        for name in ("libcrypto.lib", "libssl.lib"):
+            path = sdk / "vcpkg-installed/x64-windows-static/lib" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture\n", encoding="utf-8")
         return sdk
 
     def verify_only(self, sdk: Path):
@@ -69,6 +76,7 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertIn("zlib:x64-windows-static", script)
         self.assertIn("zstd:x64-windows-static", script)
         self.assertIn("libxml2:x64-windows-static", script)
+        self.assertIn("openssl:x64-windows-static", script)
         self.assertIn("MultiThreaded", script)
         self.assertIn("Get-FileHash", script)
         aws_lc = script[script.index('Write-Host "[4/5]'):script.index('Write-Host "[5/5]')]
@@ -90,8 +98,9 @@ class WindowsSdkContractTests(unittest.TestCase):
             "lib/lldWasm.lib",
         ):
             self.assertIn(item, script)
-        for item in ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib", "zstd_static.lib", "libxml2s.lib"):
+        for item in ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib", "zstd_static.lib", "libxml2s.lib", "libcrypto.lib", "libssl.lib"):
             self.assertIn(item, script)
+        self.assertIn("vcpkg-installed/x64-windows-static/include/openssl/ssl.h", script)
         self.assertIn("required_static_library_groups", script)
         self.assertIn("Show-VcpkgLibraryDiagnostics", script)
         self.assertIn("Static vcpkg libraries under", script)
@@ -115,10 +124,13 @@ class WindowsSdkContractTests(unittest.TestCase):
         self.assertIn("lib/crypto.lib", plan["required_artifacts"])
         self.assertIn("lib/ssl.lib", plan["required_artifacts"])
         self.assertIn("vcpkg_packages", plan)
+        self.assertIn("openssl:x64-windows-static", plan["vcpkg_packages"])
         groups = {item["name"]: item for item in plan["required_static_library_groups"]}
         self.assertEqual(groups["zlib"]["accepted"], ["zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"])
         self.assertEqual(groups["zstd"]["accepted"], ["zstd.lib", "zstd_static.lib"])
         self.assertEqual(groups["libxml2"]["accepted"], ["libxml2.lib", "libxml2s.lib"])
+        self.assertEqual(groups["openssl-crypto"]["accepted"], ["libcrypto.lib"])
+        self.assertEqual(groups["openssl-ssl"]["accepted"], ["libssl.lib"])
 
     def test_relative_sdk_paths_use_powershell_location(self):
         powershell = self.powershell()
@@ -208,6 +220,18 @@ class WindowsSdkContractTests(unittest.TestCase):
             for name in ("zlib.lib", "libzs.lib", "zs.lib", "zlibstatic.lib"):
                 self.assertIn(name, output)
             self.assertIn("libxml2.lib", output)
+
+    def test_verify_only_rejects_missing_vcpkg_openssl_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = self.create_sdk(
+                Path(tmp),
+                {"zlib": ("zlib.lib",), "zstd": ("zstd.lib",), "libxml2": ("libxml2.lib",),
+                 "openssl": ("libcrypto.lib", "libssl.lib")},
+            )
+            (sdk / "vcpkg-installed/x64-windows-static/lib/libssl.lib").unlink()
+            result = self.verify_only(sdk)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing openssl-ssl", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

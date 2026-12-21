@@ -21,6 +21,7 @@ from relocate_and_pack import (
     require_aws_lc,
     require_sdk_metadata_versions,
     require_static_layout,
+    windows_required_artifacts,
 )
 
 
@@ -265,6 +266,8 @@ def verify(args: argparse.Namespace) -> None:
         if args.target.startswith("linux-"):
             assert_linux_static_layout(sdk)
         require_aws_lc(sdk, args.target, versions)
+        if args.target == "windows-x86_64":
+            windows_required_artifacts(sdk)
         exe = build_smoke(sdk, args.target, work)
         run_checked([str(exe)], work)
         if args.target.startswith("linux-"):
