@@ -71,6 +71,16 @@ $requiredStaticLibraries = @(
         name = 'libxml2'
         directory = 'vcpkg-installed/x64-windows-static/lib'
         accepted = @('libxml2.lib', 'libxml2s.lib')
+    },
+    [ordered]@{
+        name = 'openssl-crypto'
+        directory = 'vcpkg-installed/x64-windows-static/lib'
+        accepted = @('libcrypto.lib')
+    },
+    [ordered]@{
+        name = 'openssl-ssl'
+        directory = 'vcpkg-installed/x64-windows-static/lib'
+        accepted = @('libssl.lib')
     }
 )
 
@@ -91,7 +101,8 @@ if ($PrintPlan) {
         vcpkg_packages = @(
             "zlib:x64-windows-static",
             "zstd:x64-windows-static",
-            "libxml2:x64-windows-static"
+            "libxml2:x64-windows-static",
+            "openssl:x64-windows-static"
         )
         static_crt = 'MultiThreaded'
         dynamic_crt_allowed = $false
@@ -159,6 +170,10 @@ function Test-Sdk {
                 throw "Static Windows SDK is missing $($group.name); expected one of: $accepted."
             }
         }
+        $opensslHeader = Join-Path $Root 'vcpkg-installed/x64-windows-static/include/openssl/ssl.h'
+        if (-not (Test-Path -LiteralPath $opensslHeader -PathType Leaf)) {
+            throw 'Static Windows SDK is missing vcpkg OpenSSL header: vcpkg-installed/x64-windows-static/include/openssl/ssl.h.'
+        }
         $forbidden = Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Recurse -File |
             Where-Object { $_.Name -match '^(msvcrt|msvcrtd|ucrtbase)\.(lib|dll)$' }
         if ($forbidden) {
@@ -206,7 +221,7 @@ if (-not $vcpkgRoot) {
     throw 'VCPKG_INSTALLATION_ROOT is required to build the Windows SDK.'
 }
 $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
-& $vcpkg install --classic zlib:x64-windows-static zstd:x64-windows-static libxml2:x64-windows-static "--x-install-root=$vcpkgInstalled"
+& $vcpkg install --classic zlib:x64-windows-static zstd:x64-windows-static libxml2:x64-windows-static openssl:x64-windows-static "--x-install-root=$vcpkgInstalled"
 
 Write-Host "[4/5] Building static AWS-LC $awsLcVersion"
 if (Test-Path -LiteralPath $awsLcStamp) {
