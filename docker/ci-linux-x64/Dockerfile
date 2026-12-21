@@ -45,8 +45,10 @@ RUN set -eux; \
     base="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}"; \
     curl --fail --silent --show-error --location --retry 3 "$base/oras_${ORAS_VERSION}_linux_amd64.tar.gz" --output "$archive"; \
     curl --fail --silent --show-error --location --retry 3 "$base/oras_${ORAS_VERSION}_checksums.txt" --output "$checksums"; \
-    grep "oras_${ORAS_VERSION}_linux_amd64.tar.gz" "$checksums" | sed "s#^#${archive}  #" | sha256sum -c -; \
-    tar --extract --gzip --file "$archive" --strip-components=1 -C /usr/local/bin oras; \
+    checksum="$(awk -v name="oras_${ORAS_VERSION}_linux_amd64.tar.gz" '$2 == name { print $1 }' "$checksums")"; \
+    test -n "$checksum"; \
+    echo "$checksum  $archive" | sha256sum -c -; \
+    tar --extract --gzip --file "$archive" -C /usr/local/bin oras; \
     rm -f "$archive" "$checksums"; \
     oras version
 
@@ -66,7 +68,9 @@ RUN set -eux; \
         echo "$KOVA_SDK_SHA256  $sdk_archive" | sha256sum -c -; \
     else \
         curl --fail --silent --show-error --location --retry 3 "${KOVA_SDK_URL}.sha256" --output "${sdk_archive}.sha256"; \
-        sed -E "s#^[[:xdigit:]]+[[:space:]]+([^[:space:]]+)$#${sdk_archive}#" "${sdk_archive}.sha256" | sha256sum -c -; \
+        checksum="$(awk 'NR == 1 { print $1 }' "${sdk_archive}.sha256")"; \
+        test -n "$checksum"; \
+        echo "$checksum  $sdk_archive" | sha256sum -c -; \
     fi; \
     mkdir -p /opt/kova-sdk; \
     tar --extract --zstd --file "$sdk_archive" --strip-components=1 -C /opt/kova-sdk; \
