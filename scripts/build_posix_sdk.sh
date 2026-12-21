@@ -296,6 +296,12 @@ HOST_AR="$(command -v llvm-ar-23 || command -v llvm-ar || command -v ar)"
 HOST_RANLIB="$(command -v llvm-ranlib-23 || command -v llvm-ranlib || command -v ranlib)"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
+LLVM_CXX_EXTRA_FLAGS=""
+if [[ "$OS_KIND" == "macos" ]] &&
+    "$HOST_CXX" -x c++ -fno-typed-cxx-new-delete -c /dev/null -o /dev/null >/dev/null 2>&1; then
+    LLVM_CXX_EXTRA_FLAGS="-fno-typed-cxx-new-delete"
+fi
+
 verify_sha256() {
     python3 - "$1" "$2" <<'PY'
 import hashlib
@@ -601,7 +607,7 @@ else
         "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_DEPLOYMENT_TARGET}"
         "-DCMAKE_OSX_SYSROOT=${MACOS_SYSROOT}"
         "-DCMAKE_C_FLAGS=${DEP_CFLAGS}"
-        "-DCMAKE_CXX_FLAGS=${DEP_CXXFLAGS} -nostdinc++ -nostdlib++ -isystem ${SDK_DIR}/include/c++/v1"
+        "-DCMAKE_CXX_FLAGS=${DEP_CXXFLAGS} -nostdinc++ -nostdlib++ -isystem ${SDK_DIR}/include/c++/v1 ${LLVM_CXX_EXTRA_FLAGS}"
         "-DCMAKE_CXX_STANDARD_LIBRARIES=${SDK_DIR}/lib/libc++.a ${SDK_DIR}/lib/libc++abi.a"
     )
 fi

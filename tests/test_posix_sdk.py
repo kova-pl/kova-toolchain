@@ -336,6 +336,43 @@ curl() {
         self.assertIn("-DLLVM_ENABLE_PROJECTS=\"lld\"", script)
         self.assertIn("-DBUILD_SHARED_LIBS=OFF", script)
 
+    def test_macos_typed_new_delete_flag_probe_and_llvm_wiring(self):
+        script = BUILD.read_text(encoding="utf-8")
+        probe = script[script.index('LLVM_CXX_EXTRA_FLAGS=""'):script.index("\nverify_sha256() {")]
+        self.assertIn('[[ "$OS_KIND" == "macos" ]]', probe)
+        self.assertIn('"$HOST_CXX" -x c++ -fno-typed-cxx-new-delete -c /dev/null -o /dev/null', probe)
+        self.assertIn('LLVM_CXX_EXTRA_FLAGS="-fno-typed-cxx-new-delete"', probe)
+        self.assertIn("${LLVM_CXX_EXTRA_FLAGS}", script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compiler = root / "compiler"
+            compiler.write_text("#!/bin/sh\nexit \"${COMPILER_STATUS}\"\n", encoding="utf-8")
+            compiler.chmod(0o755)
+
+            def run_probe(os_kind, status):
+                env = os.environ | {
+                    "OS_KIND": os_kind,
+                    "HOST_CXX": str(compiler),
+                    "COMPILER_STATUS": str(status),
+                }
+                return subprocess.run(
+                    ["bash", "-c", f"{probe}\nprintf '%s\\n' \"$LLVM_CXX_EXTRA_FLAGS\""],
+                    capture_output=True, text=True, check=False, env=env,
+                )
+
+            supported = run_probe("macos", 0)
+            self.assertEqual(supported.returncode, 0, supported.stderr)
+            self.assertEqual(supported.stdout, "-fno-typed-cxx-new-delete\n")
+
+            unsupported = run_probe("macos", 1)
+            self.assertEqual(unsupported.returncode, 0, unsupported.stderr)
+            self.assertEqual(unsupported.stdout, "\n")
+
+            linux = run_probe("linux", 0)
+            self.assertEqual(linux.returncode, 0, linux.stderr)
+            self.assertEqual(linux.stdout, "\n")
+
 
 if __name__ == "__main__":
     unittest.main()
