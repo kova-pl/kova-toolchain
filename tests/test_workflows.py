@@ -174,6 +174,103 @@ class WorkflowContractTests(unittest.TestCase):
         windows_verify = text.index("python scripts/verify_relocation.py", windows_delete)
         self.assertLess(windows_delete, windows_verify)
 
+    def test_ci_image_dockerfile_has_pinned_tools_and_sdk_layout(self):
+        text = (ROOT / "docker" / "ci-linux-x64" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM ubuntu:24.04", text)
+        for package in (
+            "cmake",
+            "ninja-build",
+            "g++",
+            "ccache",
+            "zstd",
+            "libsqlite3-dev",
+            "python3",
+            "python3-venv",
+            "git",
+            "curl",
+            "ca-certificates",
+            "pkg-config",
+            "xz-utils",
+        ):
+            with self.subTest(package=package):
+                self.assertIn(package, text)
+        self.assertIn("--no-install-recommends", text)
+        self.assertIn("rm -rf /var/lib/apt/lists/*", text)
+        self.assertIn("SCCACHE_VERSION=\"0.16.0\"", text)
+        self.assertIn("sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz", text)
+        self.assertIn("ORAS_VERSION=\"1.2.2\"", text)
+        self.assertIn("oras-project/oras/releases/download", text)
+        self.assertIn("sha256sum -c", text)
+        for variable in (
+            "LLVM_HOST_TOOLS_URL",
+            "LLVM_HOST_TOOLS_SHA256",
+            "KOVA_SDK_VERSION",
+            "KOVA_SDK_URL",
+            "KOVA_SDK_SHA256",
+        ):
+            with self.subTest(variable=variable):
+                self.assertIn(f"ARG {variable}", text)
+        self.assertIn("/opt/kova-host-tools/bin/clang", text)
+        self.assertIn("/opt/kova-sdk/lib/cmake/llvm/LLVMConfig.cmake", text)
+        for variable, value in (
+            ("KOVA_HOST_TOOLS_DIR", "/opt/kova-host-tools"),
+            ("KOVA_SDK_DIR", "/opt/kova-sdk"),
+            ("LLVM_ROOT", "/opt/kova-sdk"),
+            ("KOVA_STATIC_TOOLCHAIN", "ON"),
+        ):
+            with self.subTest(variable=variable):
+                self.assertIn(f"{variable}={value}", text)
+
+    def test_ci_image_workflow_builds_verifies_and_publishes_independently(self):
+        data = self.load("build-ci-image.yml")
+        self.assertEqual(data[True]["pull_request"]["paths"], [
+            "docker/ci-linux-x64/**",
+            ".github/workflows/build-ci-image.yml",
+            "toolchain.versions.json",
+        ])
+        self.assertEqual(data[True]["push"]["branches"], ["main"])
+        self.assertEqual(data[True]["push"]["paths"], data[True]["pull_request"]["paths"])
+        self.assertEqual(data[True]["workflow_dispatch"]["inputs"]["tag"]["default"], "")
+        self.assertEqual(data["permissions"], {"contents": "read", "packages": "write"})
+
+        job = data["jobs"]["build-and-verify"]
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        uses = [step.get("uses", "") for step in job["steps"]]
+        self.assertIn("actions/checkout@v6", uses)
+        self.assertIn("docker/setup-buildx-action@v3", uses)
+        self.assertIn("docker/login-action@v3", uses)
+        checkout = next(step for step in job["steps"] if step.get("uses") == "actions/checkout@v6")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        login = next(step for step in job["steps"] if step.get("uses") == "docker/login-action@v3")
+        self.assertEqual(login["if"], "github.event_name == 'push' || github.event_name == 'workflow_dispatch'")
+        build = next(step for step in job["steps"] if step.get("uses") == "docker/build-push-action@v6")
+        self.assertTrue(build["with"]["load"])
+        self.assertFalse(build["with"]["push"])
+        self.assertIn("LLVM_HOST_TOOLS_URL", build["with"]["build-args"])
+        self.assertIn("LLVM_HOST_TOOLS_SHA256", build["with"]["build-args"])
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        for required in (
+            "cmake --version",
+            "ninja --version",
+            "clang --version",
+            "ld.lld --version",
+            "sccache --version",
+            "ccache --version",
+            "oras version",
+            "python3 --version",
+            "test -f /usr/include/sqlite3.h",
+            "test -f /opt/kova-sdk/lib/cmake/llvm/LLVMConfig.cmake",
+            "test -f /opt/kova-host-tools/bin/clang",
+            "KOVA_SDK_DIR",
+            "KOVA_HOST_TOOLS_DIR",
+            "LLVM_ROOT",
+            "docker push \"$image:latest\"",
+            "docker push \"$image:$image_tag\"",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, commands)
+        self.assertNotIn("build-sdk.yml", commands)
+
     def test_all_workflows_are_valid_yaml(self):
         for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
             with self.subTest(path=path.name):
