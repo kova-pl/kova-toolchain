@@ -57,7 +57,7 @@ RUN set -eux; \
     curl --fail --silent --show-error --location --retry 3 "$LLVM_HOST_TOOLS_URL" --output "$host_archive"; \
     echo "$LLVM_HOST_TOOLS_SHA256  $host_archive" | sha256sum -c -; \
     mkdir -p /opt/kova-host-tools; \
-    tar --extract --zstd --file "$host_archive" --strip-components=1 -C /opt/kova-host-tools; \
+    zstd --long=30 --decompress --stdout "$host_archive" | tar --extract --file - --strip-components=1 -C /opt/kova-host-tools; \
     test -x /opt/kova-host-tools/bin/clang; \
     rm -f "$host_archive"
 
@@ -73,7 +73,7 @@ RUN set -eux; \
         echo "$checksum  $sdk_archive" | sha256sum -c -; \
     fi; \
     mkdir -p /opt/kova-sdk; \
-    tar --extract --zstd --file "$sdk_archive" --strip-components=1 -C /opt/kova-sdk; \
+    zstd --long=30 --decompress --stdout "$sdk_archive" | tar --extract --file - --strip-components=1 -C /opt/kova-sdk; \
     test -f /opt/kova-sdk/lib/cmake/llvm/LLVMConfig.cmake; \
     rm -f "$sdk_archive" "${sdk_archive}.sha256"
 
