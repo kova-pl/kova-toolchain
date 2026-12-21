@@ -73,7 +73,7 @@ RUN set -eux; \
         echo "$checksum  $sdk_archive" | sha256sum -c -; \
     fi; \
     mkdir -p /opt/kova-sdk; \
-    zstd --long=30 --decompress --stdout "$sdk_archive" | tar --extract --file - --strip-components=1 -C /opt/kova-sdk; \
+    zstd --long=30 --decompress --stdout "$sdk_archive" | tar --extract --file - -C /opt/kova-sdk; \
     test -f /opt/kova-sdk/lib/cmake/llvm/LLVMConfig.cmake; \
     rm -f "$sdk_archive" "${sdk_archive}.sha256"
 
